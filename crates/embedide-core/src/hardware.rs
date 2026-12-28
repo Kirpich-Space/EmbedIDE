@@ -87,14 +87,22 @@ pub fn flash_plan(root: &Path, target: &Target, executable: &str) -> Result<Buil
 
 /// Enumerate actual serial devices on demand; errors are never replaced by demo devices.
 pub fn serial_ports() -> Result<Vec<String>> {
-    serialport::available_ports()
-        .map(|ports| {
-            ports
-                .into_iter()
-                .map(|port| format!("{}  {:?}", port.port_name, port.port_type))
-                .collect()
-        })
-        .map_err(|e| Error(format!("Serial enumeration: {e}")))
+    match serialport::available_ports() {
+        Ok(ports) => Ok(ports
+            .into_iter()
+            .map(|port| format!("{}  {:?}", port.port_name, port.port_type))
+            .collect()),
+        Err(e) => {
+            if let Some(paths) = fallback_serial_ports(&e) {
+                Ok(paths
+                    .into_iter()
+                    .map(|path| format!("{path}  Unknown"))
+                    .collect())
+            } else {
+                Err(Error(format!("Serial enumeration: {e}")))
+            }
+        }
+    }
 }
 
 /// One enumerated serial device with the metadata the OS reports.
@@ -114,12 +122,105 @@ pub struct SerialPortEntry {
     pub manufacturer: Option<String>,
     /// USB product string, when known.
     pub product: Option<String>,
+    /// Recognized debug probe / USB-UART bridge hint derived from USB VID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_hint: Option<&'static str>,
+}
+
+/// Identify common embedded debug probes and USB-UART bridges by USB Vendor ID.
+pub fn probe_hint_for_vid(vid: u16) -> Option<&'static str> {
+    match vid {
+        0x0483 => Some("ST-Link (STMicroelectronics)"),
+        0x1366 => Some("SEGGER J-Link"),
+        0x0d28 => Some("CMSIS-DAP / DAPLink"),
+        0x2e8a => Some("Raspberry Pi Pico / Picoprobe"),
+        0x303a => Some("Espressif USB-Serial/JTAG"),
+        0x0403 => Some("FTDI USB-UART/JTAG"),
+        0x10c4 => Some("Silicon Labs CP210x"),
+        0x1a86 => Some("WCH CH340/CH341"),
+        _ => None,
+    }
+}
+
+fn fallback_serial_prefixes() -> &'static [&'static str] {
+    if cfg!(target_os = "netbsd") {
+        &["dtyU", "ttyU", "dty0"]
+    } else if cfg!(target_os = "openbsd") {
+        &["cuaU", "ttyU", "cua0"]
+    } else if cfg!(target_os = "hurd") {
+        &["com"]
+    } else {
+        &[]
+    }
+}
+
+fn is_unsupported_enumeration(error: &serialport::Error) -> bool {
+    if matches!(
+        error.kind(),
+        serialport::ErrorKind::Io(std::io::ErrorKind::Unsupported)
+    ) {
+        return true;
+    }
+    let msg = error.to_string().to_ascii_lowercase();
+    msg.contains("unimplemented")
+        || msg.contains("not implemented")
+        || msg.contains("unsupported")
+        || msg.contains("not supported")
+}
+
+fn scan_dev_prefixes(dev_dir: &Path, prefixes: &[&str]) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dev_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if prefixes.iter().any(|p| name_str.starts_with(p)) {
+            found.push(
+                dev_dir
+                    .join(name_str.as_ref())
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn fallback_serial_ports(error: &serialport::Error) -> Option<Vec<String>> {
+    let prefixes = fallback_serial_prefixes();
+    if prefixes.is_empty() || !is_unsupported_enumeration(error) {
+        return None;
+    }
+    Some(scan_dev_prefixes(Path::new("/dev"), prefixes))
 }
 
 /// Enumerate serial devices with structured metadata. An empty list stays empty.
 pub fn serial_port_entries() -> Result<Vec<SerialPortEntry>> {
-    let ports =
-        serialport::available_ports().map_err(|e| Error(format!("Serial enumeration: {e}")))?;
+    let ports = match serialport::available_ports() {
+        Ok(ports) => ports,
+        Err(e) => {
+            if let Some(paths) = fallback_serial_ports(&e) {
+                return Ok(paths
+                    .into_iter()
+                    .map(|name| SerialPortEntry {
+                        name,
+                        kind: "unknown",
+                        vid: None,
+                        pid: None,
+                        serial_number: None,
+                        manufacturer: None,
+                        product: None,
+                        probe_hint: None,
+                    })
+                    .collect());
+            }
+            return Err(Error(format!("Serial enumeration: {e}")));
+        }
+    };
     Ok(ports
         .into_iter()
         .map(|p| {
@@ -131,12 +232,14 @@ pub fn serial_port_entries() -> Result<Vec<SerialPortEntry>> {
                 serial_number: None,
                 manufacturer: None,
                 product: None,
+                probe_hint: None,
             };
             match p.port_type {
                 serialport::SerialPortType::UsbPort(info) => {
                     entry.kind = "usb";
                     entry.vid = Some(info.vid);
                     entry.pid = Some(info.pid);
+                    entry.probe_hint = probe_hint_for_vid(info.vid);
                     entry.serial_number = info.serial_number;
                     entry.manufacturer = info.manufacturer;
                     entry.product = info.product;
@@ -186,15 +289,31 @@ pub struct SerialMonitor {
 }
 /// Explain a failed open with the next step for the common causes.
 fn open_error(port: &str, error: &serialport::Error) -> String {
+    let os_perm_hint = if cfg!(target_os = "freebsd") || cfg!(target_os = "openbsd") {
+        "typically group `dialer` (devices like `/dev/cuaU0` / `/dev/ttyU0`); on FreeBSD `pw groupmod dialer -m $USER`"
+    } else if cfg!(target_os = "netbsd") {
+        "typically group `wheel` or `dialer` (callout devices `/dev/dtyU0` / `/dev/dty00`)"
+    } else if cfg!(target_os = "hurd") {
+        "check device node ownership (devices like `/dev/com0`, `/dev/com1`)"
+    } else {
+        "often `dialout` or `uucp` (devices `/dev/ttyACM*` / `/dev/ttyUSB*`), add yourself and log in again"
+    };
+    let os_dev_hint = if cfg!(target_os = "freebsd") || cfg!(target_os = "openbsd") {
+        "no such device: check the cable (`usbconfig` / `dmesg`) and pick `/dev/cuaU*` from `ports` (Ctrl+K)"
+    } else if cfg!(target_os = "netbsd") {
+        "no such device: check the cable (`dmesg`) and pick `/dev/dtyU*` from `ports` (Ctrl+K)"
+    } else if cfg!(target_os = "hurd") {
+        "no such device: check translator setup and pick `/dev/com*` from `ports` (Ctrl+K)"
+    } else {
+        "no such device: check the cable and pick a port from `ports` (Ctrl+K)"
+    };
     let hint = match error.kind() {
         serialport::ErrorKind::Io(std::io::ErrorKind::PermissionDenied) => format!(
             "permission denied: your user needs read/write access to the device; `ls -l {port}` \
-             shows its group (often dialout or uucp), add yourself to it and log in again"
+             shows its group ({os_perm_hint})"
         ),
         serialport::ErrorKind::NoDevice
-        | serialport::ErrorKind::Io(std::io::ErrorKind::NotFound) => {
-            "no such device: check the cable and pick a port from `ports` (Ctrl+K)".into()
-        }
+        | serialport::ErrorKind::Io(std::io::ErrorKind::NotFound) => os_dev_hint.into(),
         _ => "check device availability and OS permissions".into(),
     };
     format!("Cannot open serial {port}: {error}; {hint}")
@@ -329,5 +448,67 @@ impl Drop for SerialMonitor {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_dev_scan_filters_sorts_and_handles_missing_dir() {
+        let dir = std::env::temp_dir().join(format!("embedide-serial-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "dtyU1", "dtyU0", "ttyU0", "dty00", "cuaU1", "cuaU0", "cua00", "com1", "com0", "null",
+            "random",
+        ] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+
+        let netbsd = scan_dev_prefixes(&dir, &["dtyU", "ttyU", "dty0"]);
+        assert_eq!(
+            netbsd,
+            ["dty00", "dtyU0", "dtyU1", "ttyU0"]
+                .iter()
+                .map(|n| dir.join(n).to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        );
+        let openbsd = scan_dev_prefixes(&dir, &["cuaU", "ttyU", "cua0"]);
+        assert_eq!(
+            openbsd,
+            ["cua00", "cuaU0", "cuaU1", "ttyU0"]
+                .iter()
+                .map(|n| dir.join(n).to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        );
+        let hurd = scan_dev_prefixes(&dir, &["com"]);
+        assert_eq!(
+            hurd,
+            ["com0", "com1"]
+                .iter()
+                .map(|n| dir.join(n).to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        );
+        assert!(scan_dev_prefixes(&dir.join("missing"), &["com"]).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsupported_enumeration_classifier_matches_expected_errors() {
+        let err = serialport::Error::new(
+            serialport::ErrorKind::Unknown,
+            "available_ports is unimplemented on this OS",
+        );
+        assert!(is_unsupported_enumeration(&err));
+        let io_err = serialport::Error::new(
+            serialport::ErrorKind::Io(std::io::ErrorKind::Unsupported),
+            "unsupported",
+        );
+        assert!(is_unsupported_enumeration(&io_err));
+        let other = serialport::Error::new(serialport::ErrorKind::NoDevice, "no such device");
+        assert!(!is_unsupported_enumeration(&other));
     }
 }

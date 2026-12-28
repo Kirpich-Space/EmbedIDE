@@ -304,6 +304,8 @@ pub(crate) fn prepare(
             env: m.env.clone(),
             artifact: entry,
             up_to_date: 0,
+            parallel_compile_count: 0,
+            jobs: req.jobs.max(1),
             stamps: Vec::new(),
             output_root: Some(output_root),
             dirs: Vec::new(),
@@ -376,6 +378,8 @@ pub(crate) fn prepare(
             env: m.env.clone(),
             artifact: Some(artifact),
             up_to_date: 0,
+            parallel_compile_count: 0,
+            jobs: req.jobs.max(1),
             stamps: Vec::new(),
             output_root: Some(output_root),
             dirs: vec![out],
@@ -564,6 +568,12 @@ pub(crate) fn prepare(
         objects.push(obj);
     }
 
+    let parallel_compile_count = if needed.contains(&SourceKind::Fortran) {
+        0
+    } else {
+        steps.len()
+    };
+
     // Link with the driver of the "highest" language present
     let linker = if needed.contains(&SourceKind::Fortran) {
         sel[&SourceKind::Fortran].clone()
@@ -637,6 +647,8 @@ pub(crate) fn prepare(
         env: m.env.clone(),
         artifact: Some(artifact),
         up_to_date,
+        parallel_compile_count,
+        jobs: req.jobs.max(1),
         stamps,
         output_root: Some(output_root),
         dirs,
@@ -837,6 +849,53 @@ mod tests {
             1,
             "linker script change must trigger relink"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_native_compile_and_incremental_rebuild_work() {
+        let has_gcc = std::process::Command::new("gcc")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_gcc {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("embedide-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/main.c"),
+            "int a(void); int b(void); int c(void); int main(void){ return (a()+b()+c()) == 6 ? 0 : 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/a.c"), "int a(void){return 1;}\n").unwrap();
+        std::fs::write(dir.join("src/b.c"), "int b(void){return 2;}\n").unwrap();
+        std::fs::write(dir.join("src/c.c"), "int c(void){return 3;}\n").unwrap();
+
+        let mut m = Manifest::new("par_demo", Language::C, BuildKind::Native);
+        m.toolchain.insert("c".into(), "gcc".into());
+        let user = UserConfig::default();
+        let tools = crate::registry(&user, false);
+        let req = Request {
+            jobs: 2,
+            ..Request::default()
+        };
+        let prep = crate::prepare(&dir, Some(&m), &user, &tools, &req).unwrap();
+        assert_eq!(prep.parallel_compile_count, 4);
+        assert_eq!(prep.steps.len(), 5);
+        let out = crate::run(&prep, &crate::Cancel::default(), |_| {}).unwrap();
+        assert!(out.success, "{:?}", out.diagnostics);
+        assert!(out.artifact.as_ref().is_some_and(|p| p.is_file()));
+
+        let status = std::process::Command::new(out.artifact.unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let prep2 = crate::prepare(&dir, Some(&m), &user, &tools, &req).unwrap();
+        assert_eq!(prep2.up_to_date, 4);
+        assert!(prep2.steps.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

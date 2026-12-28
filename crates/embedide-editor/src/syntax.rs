@@ -70,6 +70,12 @@ pub enum Language {
     Rust,
     /// Zig.
     Zig,
+    /// Go.
+    Go,
+    /// GNU Make / BSD Make.
+    Makefile,
+    /// GNU / LLD Linker scripts (`.ld`, `.lds`, `.x`).
+    LinkerScript,
     /// GNU as / NASM style assembly (x86, ARM, RISC-V).
     Asm,
     /// Fortran (free and fixed form).
@@ -100,6 +106,9 @@ impl Language {
             Self::Cpp => "cpp",
             Self::Rust => "rust",
             Self::Zig => "zig",
+            Self::Go => "go",
+            Self::Makefile => "makefile",
+            Self::LinkerScript => "ld",
             Self::Asm => "asm",
             Self::Fortran => "fortran",
             Self::R => "r",
@@ -135,31 +144,35 @@ impl Language {
     }
 
     fn from_extension(ext: &str) -> Option<Self> {
-        Some(match ext {
+        let lower = ext.to_ascii_lowercase();
+        Some(match lower.as_str() {
             "c" | "h" => Self::C,
             "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" | "ipp" | "tpp" | "inl"
             | "ino" | "cu" | "cuh" => Self::Cpp,
             "rs" => Self::Rust,
             "zig" | "zon" => Self::Zig,
-            "s" | "S" | "sx" | "asm" | "nasm" => Self::Asm,
+            "go" => Self::Go,
+            "mk" | "mak" => Self::Makefile,
+            "ld" | "lds" | "x" | "icf" => Self::LinkerScript,
+            "s" | "sx" | "asm" | "nasm" | "inc" => Self::Asm,
             "sh" | "bash" | "zsh" | "ksh" | "ash" | "dash" | "mksh" | "bats" => Self::Shell,
             "py" | "pyw" | "pyi" => Self::Python,
             "js" | "mjs" | "cjs" | "jsx" => Self::JavaScript,
             "ts" | "mts" | "cts" | "tsx" => Self::TypeScript,
             "toml" => Self::Toml,
             "json" | "jsonc" | "json5" | "geojson" | "code-workspace" => Self::Json,
-            _ => match ext.to_ascii_lowercase().as_str() {
-                "f" | "for" | "ftn" | "f77" | "f90" | "f95" | "f03" | "f08" | "f18" | "fpp" => {
-                    Self::Fortran
-                }
-                "r" | "rmd" | "qmd" => Self::R,
-                _ => return None,
-            },
+            "f" | "for" | "ftn" | "f77" | "f90" | "f95" | "f03" | "f08" | "f18" | "fpp" => {
+                Self::Fortran
+            }
+            "r" | "rmd" | "qmd" => Self::R,
+            _ => return None,
         })
     }
 
     fn from_file_name(name: &str) -> Option<Self> {
         Some(match name {
+            "Makefile" | "makefile" | "GNUmakefile" | "BSDmakefile" => Self::Makefile,
+            "go.mod" | "go.sum" => Self::Go,
             ".bashrc" | ".bash_profile" | ".bash_login" | ".bash_logout" | ".profile"
             | ".zshrc" | ".zprofile" | ".zshenv" | ".kshrc" | "PKGBUILD" | "APKBUILD"
             | ".envrc" => Self::Shell,
@@ -201,6 +214,8 @@ pub enum LineState {
     Str(Quote),
     /// Inside a Rust raw string with this many `#`.
     RawStr(u8),
+    /// Inside a C++ raw string `R"delim(...)delim"` until `)delim"`.
+    CppRawStr(Box<str>),
     /// Inside a shell heredoc ended by `tag` (`<<-` strips leading tabs).
     Heredoc {
         /// Terminator word.
@@ -255,6 +270,8 @@ pub fn highlight_line_in(
     match language {
         Language::Plain => LineState::Normal,
         Language::Shell => lexer.shell(state.clone()),
+        Language::Makefile => lexer.makefile(state.clone()),
+        Language::LinkerScript => lexer.code(&LINKER_SCRIPT, state.clone()),
         Language::Asm => lexer.asm(state.clone(), dialect),
         Language::Toml => lexer.toml(state.clone()),
         Language::Json => lexer.code(&JSON, state.clone()),
@@ -264,6 +281,7 @@ pub fn highlight_line_in(
         Language::Cpp => lexer.code(&CPP, state.clone()),
         Language::Rust => lexer.code(&RUST, state.clone()),
         Language::Zig => lexer.code(&ZIG, state.clone()),
+        Language::Go => lexer.code(&GO, state.clone()),
         Language::Python => lexer.code(&PYTHON, state.clone()),
         Language::JavaScript => lexer.code(&JAVASCRIPT, state.clone()),
         Language::TypeScript => lexer.code(&TYPESCRIPT, state.clone()),
@@ -350,7 +368,8 @@ impl Highlighter {
         self.validated = false;
     }
 
-    /// Keep cached end states only up to the first line whose text changed.
+    /// Keep cached end states only up to the first changed line; if a line's
+    /// new end state matches the old cached end state, preserve all downstream lines!
     fn validate(&mut self, state: &EditorState) {
         if self.validated {
             return;
@@ -358,9 +377,35 @@ impl Highlighter {
         self.validated = true;
         let count = state.line_count();
         self.lines.truncate(count);
+        let Some(language) = self.language else {
+            self.lines.clear();
+            return;
+        };
+        if language == Language::Plain {
+            self.lines.clear();
+            return;
+        }
+        let mut scratch = Vec::new();
         for index in 0..self.lines.len() {
-            if line_hash(state, index) != Some(self.lines[index].0) {
+            let Some(hash) = line_hash(state, index) else {
                 self.lines.truncate(index);
+                break;
+            };
+            if hash == self.lines[index].0 {
+                continue;
+            }
+            let start = self.start_state(index);
+            let new_end = match line_text(state, index) {
+                Some((_, text)) => {
+                    scratch.clear();
+                    highlight_line_in(language, self.dialect, &text, &start, &mut scratch)
+                }
+                None => start,
+            };
+            let converged = new_end == self.lines[index].1;
+            self.lines[index] = (hash, new_end);
+            if !converged {
+                self.lines.truncate(index + 1);
                 break;
             }
         }
@@ -469,6 +514,12 @@ struct Spec {
     decorators: bool,
     /// `$` is an identifier character (JavaScript).
     dollar_ident: bool,
+    /// `.` may appear inside identifiers (R: `data.frame`, `is.na`, `read.csv`).
+    dot_ident: bool,
+    /// Allow C++14 `'` digit separator in numbers.
+    cpp_digit_sep: bool,
+    /// Allow C++11 `R"delim(...)delim"` raw strings.
+    cpp_raw_strings: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -508,6 +559,9 @@ const BASE: Spec = Spec {
     json: false,
     decorators: false,
     dollar_ident: false,
+    dot_ident: false,
+    cpp_digit_sep: false,
+    cpp_raw_strings: false,
 };
 
 const C_KEYWORDS: &[&str] = &[
@@ -586,6 +640,7 @@ const C: Spec = Spec {
     defines_type: &["struct", "union", "enum"],
     hash_preprocessor: true,
     suffix_t_types: true,
+    cpp_digit_sep: true,
     ..BASE
 };
 
@@ -701,6 +756,8 @@ const CPP: Spec = Spec {
     hash_preprocessor: true,
     suffix_t_types: true,
     pascal_types: true,
+    cpp_digit_sep: true,
+    cpp_raw_strings: true,
     ..BASE
 };
 
@@ -1555,6 +1612,7 @@ const R: Spec = Spec {
     single: SingleQuote::Str,
     calls: true,
     caps_constants: false,
+    dot_ident: true,
     ..BASE
 };
 
@@ -1564,6 +1622,132 @@ const JSON: Spec = Spec {
     calls: false,
     caps_constants: false,
     json: true,
+    ..BASE
+};
+
+const GO: Spec = Spec {
+    keywords: &[
+        "break",
+        "case",
+        "chan",
+        "const",
+        "continue",
+        "default",
+        "defer",
+        "else",
+        "fallthrough",
+        "for",
+        "func",
+        "go",
+        "goto",
+        "if",
+        "import",
+        "interface",
+        "map",
+        "package",
+        "range",
+        "return",
+        "select",
+        "struct",
+        "switch",
+        "type",
+        "var",
+    ],
+    types: &[
+        "any",
+        "bool",
+        "byte",
+        "comparable",
+        "complex64",
+        "complex128",
+        "error",
+        "float32",
+        "float64",
+        "int",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "rune",
+        "string",
+        "uint",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "uintptr",
+    ],
+    constants: &["true", "false", "nil", "iota"],
+    builtins: &[
+        "append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make",
+        "max", "min", "new", "panic", "print", "println", "real", "recover",
+    ],
+    defines_function: &["func"],
+    defines_type: &["type"],
+    backtick_template: true,
+    single: SingleQuote::Char,
+    calls: true,
+    caps_constants: false,
+    ..BASE
+};
+
+const LINKER_SCRIPT: Spec = Spec {
+    line_comments: &[],
+    keywords: &[
+        "ENTRY",
+        "MEMORY",
+        "SECTIONS",
+        "PHDRS",
+        "VERSION",
+        "GROUP",
+        "INPUT",
+        "OUTPUT",
+        "OUTPUT_FORMAT",
+        "OUTPUT_ARCH",
+        "SEARCH_DIR",
+        "STARTUP",
+        "ASSERT",
+        "EXTERN",
+        "FORCE_COMMON_ALLOCATION",
+        "PROVIDE",
+        "PROVIDE_HIDDEN",
+        "HIDDEN",
+        "KEEP",
+        "SORT",
+        "SORT_BY_NAME",
+        "SORT_BY_ALIGNMENT",
+        "AT",
+        "ADDR",
+        "LOADADDR",
+        "SIZEOF",
+        "SIZEOF_HEADERS",
+        "ALIGNOF",
+        "ALIGN",
+        "ORIGIN",
+        "LENGTH",
+        "DEFINED",
+        "FILL",
+        "BYTE",
+        "SHORT",
+        "LONG",
+        "QUAD",
+        "SQUAD",
+        "EXCLUDE_FILE",
+        "DISCARD",
+        "INCLUDE",
+        "SUBALIGN",
+        "NOLOAD",
+        "DSECT",
+        "COPY",
+        "INFO",
+        "OVERLAY",
+    ],
+    types: &[
+        "FLASH", "RAM", "SRAM", "ROM", "CCMRAM", "DTCM", "ITCM", "TEXT", "DATA", "BSS",
+    ],
+    single: SingleQuote::None,
+    calls: false,
+    caps_constants: false,
     ..BASE
 };
 
@@ -1620,16 +1804,19 @@ impl Lexer<'_, '_> {
             self.i += 1;
         }
     }
-    fn ident_end(&self, from: usize, dollar: bool) -> usize {
+    fn ident_end_spec(&self, from: usize, dollar: bool, dot: bool) -> usize {
         let mut end = from;
         for ch in self.s[from..].chars() {
-            if is_ident(ch) || (dollar && ch == '$') {
+            if is_ident(ch) || (dollar && ch == '$') || (dot && ch == '.') {
                 end += ch.len_utf8();
             } else {
                 break;
             }
         }
         end
+    }
+    fn ident_end(&self, from: usize, dollar: bool) -> usize {
+        self.ident_end_spec(from, dollar, false)
     }
     /// Next non-blank byte after `from`.
     fn next_significant(&self, from: usize) -> Option<u8> {
@@ -1639,20 +1826,39 @@ impl Lexer<'_, '_> {
             .find(|b| !matches!(b, b' ' | b'\t'))
     }
     fn number(&mut self) {
+        self.number_spec(false, false);
+    }
+    fn number_spec(&mut self, fortran: bool, cpp_digit_sep: bool) {
         let start = self.i;
         let hex = self.at("0x") || self.at("0X");
         let mut prev = 0u8;
+        let mut saw_dot = false;
         while let Some(byte) = self.peek_at(0) {
             let exponent_sign = matches!(byte, b'+' | b'-')
-                && (matches!(prev, b'e' | b'E') && !hex || matches!(prev, b'p' | b'P'));
-            if byte == b'.' && self.peek_at(1) == Some(b'.') {
-                break;
-            }
-            if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.' || exponent_sign {
+                && ((matches!(prev, b'e' | b'E') && !hex)
+                    || matches!(prev, b'p' | b'P')
+                    || (fortran && matches!(prev, b'd' | b'D')));
+            if byte == b'.' {
+                if saw_dot || self.peek_at(1) == Some(b'.') {
+                    break;
+                }
+                // Do not swallow method calls (`0.abs()`, `1.bit_length()`) or Fortran
+                // dot-operators (`1.eq.2`, `1.0.lt.2.0`) as part of the number.
+                let next = self.peek_at(1);
+                if next.is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
+                    break;
+                }
+                saw_dot = true;
                 prev = byte;
                 self.i += 1;
-            } else if byte == b'\'' && self.peek_at(1).is_some_and(|b| b.is_ascii_hexdigit()) {
-                // C++14 digit separator.
+            } else if byte.is_ascii_alphanumeric() || byte == b'_' || exponent_sign {
+                prev = byte;
+                self.i += 1;
+            } else if cpp_digit_sep
+                && byte == b'\''
+                && self.peek_at(1).is_some_and(|b| b.is_ascii_hexdigit())
+            {
+                // C++14 digit separator only in C/C++.
                 self.i += 1;
             } else {
                 break;
@@ -1672,6 +1878,14 @@ impl Lexer<'_, '_> {
                 continue;
             }
             if self.at(close) {
+                // For triple-quoted strings (`"""` / `'''`), consume any extra closing quotes
+                // so Python `"""text""""` closes cleanly on the final triple quote.
+                if matches!(close, "\"\"\"" | "'''") {
+                    let q = close.as_bytes()[0];
+                    while self.i + close.len() < self.b.len() && self.b[self.i + close.len()] == q {
+                        self.i += 1;
+                    }
+                }
                 self.i += close.len();
                 return true;
             }
@@ -1727,18 +1941,37 @@ impl Lexer<'_, '_> {
         }
     }
 
-    /// Generic lexer for C-family, Rust, Zig, Python, JS/TS, Fortran and JSON.
+    fn cpp_raw_string(&mut self, delim: &str, start: usize) -> LineState {
+        let close = format!("){delim}\"");
+        let closed = self.string_body(&close, false);
+        self.emit(start, self.i, Highlight::String);
+        if closed {
+            LineState::Normal
+        } else {
+            LineState::CppRawStr(delim.into())
+        }
+    }
+
+    /// Generic lexer for C-family, Rust, Zig, Go, Python, JS/TS, Fortran, R, Linker and JSON.
     fn code(&mut self, spec: &Spec, state: LineState) -> LineState {
         let resumed = match state {
             LineState::Comment(depth) => self.block_comment(spec, depth, 0),
             LineState::Str(quote) => self.resume_string(quote, spec),
             LineState::RawStr(hashes) => self.raw_string(hashes, 0),
+            LineState::CppRawStr(delim) => self.cpp_raw_string(&delim, 0),
             LineState::Normal | LineState::Heredoc { .. } => {
                 self.skip_spaces();
                 if spec.hash_preprocessor && self.at("#") {
                     return self.preprocessor_line(spec);
                 }
-                if spec.fortran && matches!(self.b.first(), Some(b'*')) {
+                if spec.fortran
+                    && matches!(self.b.first(), Some(b'*' | b'C' | b'c' | b'D' | b'd'))
+                    && (matches!(self.b.first(), Some(b'*'))
+                        || matches!(
+                            self.b.get(1),
+                            None | Some(b' ' | b'\t' | b'!' | b'-' | b'=')
+                        ))
+                {
                     self.i = 0;
                     self.rest(Highlight::Comment);
                     return LineState::Normal;
@@ -1781,6 +2014,10 @@ impl Lexer<'_, '_> {
                     self.i += 1;
                     expect = pending;
                 }
+                b'\\' if spec.zig && self.at("\\\\") => {
+                    self.rest(Highlight::String);
+                    break;
+                }
                 b'"' if spec.triple_quotes && self.at("\"\"\"") => {
                     self.i += 3;
                     let state = self.resume_string(Quote::TripleDouble, spec);
@@ -1791,7 +2028,23 @@ impl Lexer<'_, '_> {
                 }
                 b'"' => {
                     self.i += 1;
-                    let closed = self.string_body("\"", true);
+                    let closed = if spec.fortran {
+                        let mut c = false;
+                        while self.i < self.b.len() {
+                            if self.at("\"\"") {
+                                self.i += 2;
+                            } else if self.at("\"") {
+                                self.i += 1;
+                                c = true;
+                                break;
+                            } else {
+                                self.bump();
+                            }
+                        }
+                        c
+                    } else {
+                        self.string_body("\"", true)
+                    };
                     let kind = if spec.json && self.next_significant(self.i) == Some(b':') {
                         Highlight::Variable
                     } else {
@@ -1842,19 +2095,24 @@ impl Lexer<'_, '_> {
                         return state;
                     }
                 }
-                b'0'..=b'9' => self.number(),
+                b'0'..=b'9' => self.number_spec(spec.fortran, spec.cpp_digit_sep),
                 b'.' if spec.fortran => self.fortran_dot(),
                 b'.' if self.peek_at(1).is_some_and(|b| b.is_ascii_digit())
                     && (start == 0 || self.b[start - 1] != b'.') =>
                 {
-                    self.number()
+                    self.number_spec(spec.fortran, spec.cpp_digit_sep)
                 }
                 b'#' if spec.rust && matches!(self.peek_at(1), Some(b'[' | b'!')) => {
                     self.rust_attribute()
                 }
+                b'@' if spec.zig && self.peek_at(1) == Some(b'"') => {
+                    self.i += 2;
+                    self.string_body("\"", true);
+                    self.emit(start, self.i, Highlight::Function);
+                }
                 b'@' if spec.decorators || spec.zig => {
                     self.i += 1;
-                    let end = self.ident_end(self.i, false);
+                    let end = self.ident_end_spec(self.i, false, spec.decorators);
                     if end > self.i {
                         self.i = end;
                         let kind = if spec.zig {
@@ -1968,6 +2226,11 @@ impl Lexer<'_, '_> {
         let mut depth = 0usize;
         while self.i < self.b.len() {
             match self.b[self.i] {
+                b'"' => {
+                    self.i += 1;
+                    self.string_body("\"", true);
+                    continue;
+                }
                 b'[' => depth += 1,
                 b']' => {
                     depth = depth.saturating_sub(1);
@@ -2014,10 +2277,35 @@ impl Lexer<'_, '_> {
 
     fn identifier(&mut self, spec: &Spec, expect: Option<Highlight>) -> Option<Highlight> {
         let start = self.i;
-        let end = self.ident_end(self.i, spec.dollar_ident);
+        let end = self.ident_end_spec(self.i, spec.dollar_ident, spec.dot_ident);
         let word = &self.s[start..end];
         self.i = end;
-        // String prefixes: Python r"", f"", b''…; Rust b"", r#""#, br""; C L"", u8"".
+        // Rust raw identifiers `r#match`, `r#type`, etc.
+        if spec.rust
+            && word == "r"
+            && self.b.get(end) == Some(&b'#')
+            && self
+                .b
+                .get(end + 1)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            let id_end = self.ident_end(end + 1, false);
+            self.i = id_end;
+            return None;
+        }
+        // Fortran BOZ literals (`z'FF'`, `b'1010'`, `o'77'`).
+        if spec.fortran
+            && matches!(word, "z" | "Z" | "b" | "B" | "o" | "O" | "x" | "X")
+            && matches!(self.b.get(end), Some(b'\'' | b'"'))
+        {
+            let q = self.b[end];
+            self.i = end + 1;
+            let close = if q == b'\'' { "'" } else { "\"" };
+            self.string_body(close, false);
+            self.emit(start, self.i, Highlight::Number);
+            return None;
+        }
+        // String prefixes: Python r"", f"", b''…; Rust b"", r#""#, br""; C++ L"", u8"", R"d(...)d".
         if let Some(&quote) = self.b.get(end) {
             let lower = word.to_ascii_lowercase();
             if spec.python
@@ -2042,7 +2330,7 @@ impl Lexer<'_, '_> {
                     Quote::Double => "\"",
                     _ => "'",
                 };
-                let closed = self.string_body(close, true);
+                let closed = self.string_body(close, !lower.contains('r'));
                 self.emit(start, self.i, Highlight::String);
                 if !closed && triple {
                     // Remember the open triple-quoted string for the next line.
@@ -2051,7 +2339,7 @@ impl Lexer<'_, '_> {
                 return None;
             }
             if spec.rust && matches!(word, "r" | "br" | "b" | "c" | "cr") {
-                if quote == b'#' || (quote == b'"' && word.ends_with('r')) {
+                if word.ends_with('r') && (quote == b'#' || quote == b'"') {
                     let mut hashes = 0u8;
                     let mut j = end;
                     while self.b.get(j) == Some(&b'#') {
@@ -2081,16 +2369,33 @@ impl Lexer<'_, '_> {
                     return None;
                 }
             }
-            if !spec.rust
-                && !spec.python
+            if spec.cpp_raw_strings
                 && quote == b'"'
-                && matches!(
-                    word,
-                    "L" | "u" | "U" | "u8" | "R" | "LR" | "uR" | "UR" | "u8R"
-                )
+                && matches!(word, "R" | "LR" | "uR" | "UR" | "u8R")
             {
                 self.i = end + 1;
-                self.string_body("\"", !word.ends_with('R'));
+                if let Some(paren) = self.s[self.i..].find('(') {
+                    let delim = self.s[self.i..self.i + paren].to_string();
+                    self.i += paren + 1;
+                    let state = self.cpp_raw_string(&delim, start);
+                    if state != LineState::Normal {
+                        self.pending = Some(state);
+                    }
+                    return None;
+                }
+                self.string_body("\"", false);
+                self.emit(start, self.i, Highlight::String);
+                return None;
+            }
+            if !spec.rust
+                && !spec.python
+                && !spec.zig
+                && !spec.fortran
+                && quote == b'"'
+                && matches!(word, "L" | "u" | "U" | "u8")
+            {
+                self.i = end + 1;
+                self.string_body("\"", true);
                 self.emit(start, self.i, Highlight::String);
                 return None;
             }
@@ -2444,11 +2749,30 @@ impl Lexer<'_, '_> {
             } else if byte == b'$'
                 && close == b'"'
                 && self.peek_at(1).is_some_and(|b| {
-                    b == b'{' || b == b'_' || b.is_ascii_alphanumeric() || b"@*#?$!".contains(&b)
+                    b == b'{'
+                        || b == b'('
+                        || b == b'_'
+                        || b.is_ascii_alphanumeric()
+                        || b"@*#?$!".contains(&b)
                 })
             {
                 self.emit(segment, self.i, Highlight::String);
-                self.shell_dollar();
+                if self.peek_at(1) == Some(b'(') {
+                    let s = self.i;
+                    self.i += 2;
+                    let mut depth = 1usize;
+                    while self.i < self.b.len() && depth > 0 {
+                        match self.b[self.i] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        self.bump();
+                    }
+                    self.emit(s, self.i, Highlight::Variable);
+                } else {
+                    self.shell_dollar();
+                }
                 segment = self.i;
             } else {
                 self.bump();
@@ -2465,15 +2789,31 @@ const CPP_DIRECTIVES: &[&str] = &[
     "warning", "pragma", "line",
 ];
 
-fn is_register(word: &str) -> bool {
-    const FIXED: &[&str] = &[
+fn is_register_for(word: &str, dialect: Option<crate::asm::Dialect>) -> bool {
+    use crate::asm::Dialect;
+    const X86_FIXED: &[&str] = &[
         "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rsp", "rbp", "rip", "eax", "ebx", "ecx", "edx",
         "esi", "edi", "esp", "ebp", "eip", "ax", "bx", "cx", "dx", "si", "di", "bp", "ip", "al",
         "ah", "bl", "bh", "cl", "ch", "dl", "dh", "sil", "dil", "spl", "bpl", "cs", "ds", "es",
-        "fs", "gs", "ss", "st", "sp", "lr", "pc", "fp", "sb", "sl", "xzr", "wzr", "apsr", "cpsr",
-        "spsr", "zero", "ra", "gp", "tp", "rflags", "eflags",
+        "fs", "gs", "ss", "st", "rflags", "eflags",
     ];
-    if FIXED.contains(&word) {
+    const ARM_FIXED: &[&str] = &[
+        "sp", "wsp", "lr", "pc", "fp", "sb", "sl", "xzr", "wzr", "apsr", "cpsr", "spsr",
+    ];
+    const RISCV_FIXED: &[&str] = &[
+        "zero", "ra", "sp", "gp", "tp", "fp", "mstatus", "mtvec", "mepc", "mcause", "mtval", "mie",
+        "mip", "mhartid", "sstatus", "stvec", "sepc", "scause", "stval", "sie", "sip", "satp",
+    ];
+    let is_x86 = matches!(
+        dialect,
+        None | Some(Dialect::Nasm | Dialect::GasAtt | Dialect::GasIntel)
+    );
+    let is_arm = matches!(dialect, None | Some(Dialect::Arm | Dialect::Aarch64));
+    let is_rv = matches!(dialect, None | Some(Dialect::RiscV));
+    if (is_x86 && X86_FIXED.contains(&word))
+        || (is_arm && ARM_FIXED.contains(&word))
+        || (is_rv && RISCV_FIXED.contains(&word))
+    {
         return true;
     }
     let digits = word.trim_start_matches(|c: char| c.is_ascii_alphabetic());
@@ -2487,16 +2827,27 @@ fn is_register(word: &str) -> bool {
         return false;
     };
     if !suffix.is_empty() {
-        return prefix == "r" && (8..=15).contains(&n) && matches!(suffix, "b" | "w" | "d");
+        return is_x86
+            && prefix == "r"
+            && (8..=15).contains(&n)
+            && matches!(suffix, "b" | "w" | "d");
     }
     match prefix {
-        "r" => n <= 15,
-        "x" | "w" | "v" | "q" | "d" | "s" | "f" | "xmm" | "ymm" | "zmm" => n <= 31,
-        "a" | "fa" => n <= 7,
-        "t" | "ft" => n <= 11,
-        "fs" => n <= 11,
-        "k" | "mm" | "st" | "dr" => n <= 7,
-        "cr" => n <= 15,
+        "r" => (is_x86 || is_arm) && n <= 15,
+        "xmm" | "ymm" | "zmm" | "k" | "mm" | "st" | "dr" | "cr" => {
+            is_x86
+                && match prefix {
+                    "xmm" | "ymm" | "zmm" => n <= 31,
+                    "cr" => n <= 15,
+                    _ => n <= 7,
+                }
+        }
+        "x" | "w" | "v" | "q" | "d" | "s" | "b" | "h" => {
+            is_arm && n <= 31 || (is_rv && prefix == "x" && n <= 31)
+        }
+        "f" => is_rv && n <= 31,
+        "a" | "fa" => is_rv && n <= 7,
+        "t" | "ft" | "fs" => is_rv && n <= 11,
         _ => false,
     }
 }
@@ -2523,7 +2874,7 @@ impl Lexer<'_, '_> {
         }
         self.skip_spaces();
         let mut mnemonic = false;
-        if self.at("#") || self.at("%") {
+        if self.at("#") || (self.at("%") && matches!(dialect, None | Some(Dialect::Nasm))) {
             let word_end = self.ident_end(self.i + 1, false);
             let word = &self.s[self.i + 1..word_end];
             let nasm = self.at("%") && !word.is_empty();
@@ -2531,6 +2882,17 @@ impl Lexer<'_, '_> {
                 let start = self.i;
                 self.i = word_end;
                 self.emit(start, self.i, Highlight::Preprocessor);
+                if matches!(word, "include" | "import") {
+                    self.skip_spaces();
+                    if self.at("<") {
+                        let s = self.i;
+                        while self.i < self.b.len() && self.b[self.i] != b'>' {
+                            self.bump();
+                        }
+                        self.i = (self.i + 1).min(self.b.len());
+                        self.emit(s, self.i, Highlight::String);
+                    }
+                }
                 // Directive arguments are operands, not mnemonics.
                 mnemonic = true;
             } else if self.at("#") {
@@ -2554,7 +2916,7 @@ impl Lexer<'_, '_> {
                     mnemonic = false;
                     branch = false;
                 }
-                b'/' if self.at("//") => {
+                b'/' if dialect != Some(Dialect::Nasm) && self.at("//") => {
                     self.rest(Highlight::Comment);
                     break;
                 }
@@ -2602,8 +2964,24 @@ impl Lexer<'_, '_> {
                     self.string_body("\"", true);
                     self.emit(start, self.i, Highlight::String);
                 }
+                b'\'' if dialect == Some(Dialect::Nasm) => {
+                    self.i += 1;
+                    self.string_body("'", false);
+                    self.emit(start, self.i, Highlight::String);
+                }
                 b'\'' => self.char_or_lifetime(&ASM_SPEC),
-                b'0'..=b'9' => self.number(),
+                b'0'..=b'9' => {
+                    let mut end = self.i;
+                    while end < self.b.len() && self.b[end].is_ascii_digit() {
+                        end += 1;
+                    }
+                    if !mnemonic && self.b.get(end) == Some(&b':') {
+                        self.i = end + 1;
+                        self.emit(start, self.i, Highlight::Function);
+                    } else {
+                        self.number();
+                    }
+                }
                 b'+' | b'-' | b'*' | b'/' | b'=' | b'<' | b'>' | b'&' | b'|' | b'~' | b'!'
                 | b'^' => {
                     self.i += 1;
@@ -2628,7 +3006,33 @@ impl Lexer<'_, '_> {
                         } else if !mnemonic {
                             mnemonic = true;
                             branch = dialect.is_some_and(|d| d.is_branch(word));
-                            let kind = if word.starts_with('.') && !word.starts_with("b.") {
+                            let lower = word.to_ascii_lowercase();
+                            let is_nasm_dir = dialect == Some(Dialect::Nasm)
+                                && matches!(
+                                    lower.as_str(),
+                                    "section"
+                                        | "segment"
+                                        | "global"
+                                        | "extern"
+                                        | "bits"
+                                        | "default"
+                                        | "db"
+                                        | "dw"
+                                        | "dd"
+                                        | "dq"
+                                        | "dt"
+                                        | "resb"
+                                        | "resw"
+                                        | "resd"
+                                        | "resq"
+                                        | "equ"
+                                        | "align"
+                                        | "org"
+                                        | "times"
+                                );
+                            let kind = if (word.starts_with('.') && !word.starts_with("b."))
+                                || is_nasm_dir
+                            {
                                 Highlight::Preprocessor
                             } else if branch {
                                 Highlight::Branch
@@ -2636,7 +3040,7 @@ impl Lexer<'_, '_> {
                                 Highlight::Keyword
                             };
                             self.emit(start, end, kind);
-                        } else if is_register(&word.to_ascii_lowercase()) {
+                        } else if is_register_for(&word.to_ascii_lowercase(), dialect) {
                             self.emit(start, end, Highlight::Variable);
                         } else if branch {
                             // The target of a jump or call: a label.
@@ -2674,16 +3078,22 @@ impl Lexer<'_, '_> {
             }
             _ => {
                 self.skip_spaces();
-                if self.at("[") {
-                    let start = self.i;
-                    while self.i < self.b.len() && self.b[self.i] != b'#' {
-                        let closing = self.b[self.i] == b']';
-                        self.bump();
-                        if closing && !self.at("]") {
-                            break;
+                // Distinguish top-level `[table]` from nested multiline array items `[1, 2]`.
+                if self.at("[") && !self.b.contains(&b'=') {
+                    let line_trim = self.s[self.i..].trim_end();
+                    let closes_table = line_trim.ends_with(']')
+                        && !line_trim[1..line_trim.len().saturating_sub(1)].contains(',');
+                    if closes_table || line_trim.contains('#') {
+                        let start = self.i;
+                        while self.i < self.b.len() && self.b[self.i] != b'#' {
+                            let closing = self.b[self.i] == b']';
+                            self.bump();
+                            if closing && !self.at("]") {
+                                break;
+                            }
                         }
+                        self.emit(start, self.i, Highlight::Type);
                     }
-                    self.emit(start, self.i, Highlight::Type);
                 }
             }
         }
@@ -2760,7 +3170,10 @@ impl Lexer<'_, '_> {
                     } else if word.len() >= 10
                         && word.as_bytes()[4] == b'-'
                         && word[..4].bytes().all(|b| b.is_ascii_digit())
-                        || word.len() >= 8 && word.as_bytes()[2] == b':'
+                        || (word.len() >= 8
+                            && word.as_bytes()[2] == b':'
+                            && word[..2].bytes().all(|b| b.is_ascii_digit())
+                            && word[3..5].bytes().all(|b| b.is_ascii_digit()))
                     {
                         // Offset date-time, local date or local time.
                         let mut e = end;
@@ -2780,7 +3193,8 @@ impl Lexer<'_, '_> {
                     } else if matches!(word, "true" | "false") {
                         Some(Highlight::Constant)
                     } else if first.is_ascii_digit()
-                        || matches!(first, b'+' | b'-')
+                        || (matches!(first, b'+' | b'-')
+                            && word.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
                         || matches!(word, "inf" | "nan" | "+inf" | "-inf" | "+nan" | "-nan")
                     {
                         Some(Highlight::Number)
@@ -2792,6 +3206,99 @@ impl Lexer<'_, '_> {
                         self.emit(start, end, kind);
                     }
                 }
+            }
+        }
+        LineState::Normal
+    }
+
+    /// Makefile: comments, targets, tab recipes, variable refs `$(VAR)`/`$@`, conditionals.
+    fn makefile(&mut self, _state: LineState) -> LineState {
+        let is_recipe = self.b.first() == Some(&b'\t');
+        if !is_recipe {
+            self.skip_spaces();
+            if self.at("#") {
+                self.rest(Highlight::Comment);
+                return LineState::Normal;
+            }
+            // Conditionals / directives at top level.
+            let end = self.ident_end(self.i, false);
+            let word = &self.s[self.i..end];
+            if matches!(
+                word,
+                "ifeq"
+                    | "ifneq"
+                    | "ifdef"
+                    | "ifndef"
+                    | "else"
+                    | "endif"
+                    | "include"
+                    | "-include"
+                    | "sinclude"
+                    | "export"
+                    | "unexport"
+                    | "define"
+                    | "endef"
+                    | "override"
+                    | "vpath"
+            ) {
+                let s = self.i;
+                self.i = end;
+                self.emit(s, self.i, Highlight::Keyword);
+            } else if let Some(eq) = self.s[self.i..].find('=') {
+                let colon = self.s[self.i..].find(':');
+                if colon.is_none_or(|c| c >= eq.saturating_sub(1)) && !word.is_empty() {
+                    let s = self.i;
+                    self.emit(s, end, Highlight::Variable);
+                    self.i = end;
+                }
+            } else if let Some(colon) = self.s[self.i..].find(':') {
+                let target_end = self.i + colon;
+                if target_end > self.i && !self.s[self.i..target_end].contains('#') {
+                    let s = self.i;
+                    self.emit(s, target_end, Highlight::Function);
+                    self.i = target_end + 1;
+                    self.emit(target_end, self.i, Highlight::Operator);
+                }
+            }
+        }
+        while self.i < self.b.len() {
+            let start = self.i;
+            match self.b[self.i] {
+                b'#' => {
+                    self.rest(Highlight::Comment);
+                    break;
+                }
+                b'$' => {
+                    self.i += 1;
+                    if matches!(self.peek_at(0), Some(b'(' | b'{')) {
+                        let close = if self.b[self.i] == b'(' { b')' } else { b'}' };
+                        self.i += 1;
+                        while self.i < self.b.len() && self.b[self.i] != close {
+                            self.bump();
+                        }
+                        if self.i < self.b.len() {
+                            self.i += 1;
+                        }
+                    } else if self.i < self.b.len() {
+                        self.bump();
+                    }
+                    self.emit(start, self.i, Highlight::Variable);
+                }
+                b'"' => {
+                    self.i += 1;
+                    self.string_body("\"", true);
+                    self.emit(start, self.i, Highlight::String);
+                }
+                b'\'' => {
+                    self.i += 1;
+                    self.string_body("'", false);
+                    self.emit(start, self.i, Highlight::String);
+                }
+                b':' | b'=' | b'?' | b'+' | b';' => {
+                    self.i += 1;
+                    self.emit(start, self.i, Highlight::Operator);
+                }
+                _ => self.bump(),
             }
         }
         LineState::Normal

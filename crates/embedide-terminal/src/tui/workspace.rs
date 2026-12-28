@@ -9,7 +9,7 @@ use super::{
     normalize_key,
     screen::{Screen, Theme},
     term::{self, TerminalPane},
-    theme::{Paint, Role},
+    theme::{Paint, Role, Surface},
     TuiEditor,
 };
 use crate::FrontendError;
@@ -77,6 +77,20 @@ const COMMANDS: &[(&str, &str)] = &[
         "AI Inline Suggestion at the Cursor (Alt+\\, Insert mode; Tab accepts)",
     ),
     ("lsp_restart", "Restart Language Servers (completion)"),
+    ("goto_definition", "LSP: Go to Definition (gd / F12)"),
+    ("jump_back", "Jump Back to Previous Location (Ctrl+O)"),
+    ("hover", "LSP: Hover Documentation (K)"),
+    ("references", "LSP: Find References (gr / Shift+F12)"),
+    ("rename_symbol", "LSP: Rename Symbol (Shift+F6)"),
+    ("find_in_file", "Search in Current File (Ctrl+F / /)"),
+    (
+        "replace_in_file",
+        "Replace in Current File (Ctrl+H / :%s/a/b/g)",
+    ),
+    ("prev_document", "Previous Open Tab (Shift+F10 / Ctrl+PgUp)"),
+    ("next_document", "Next Open Tab (F10 / Ctrl+PgDn)"),
+    ("prev_panel", "Previous Bottom Panel (Shift+F4)"),
+    ("toggle_hidden", "Explorer: Show / Hide Dotfiles (.)"),
     ("labels", "Go to Label (assembly: labels of this file)"),
     ("hex", "Open in HEX View (current file; :hex <path>)"),
     (
@@ -121,14 +135,21 @@ const COMMANDS: &[(&str, &str)] = &[
     ("serial_clear", "Clear Serial View"),
     ("serial_export", "Export Serial Output (new file)"),
     ("debug", "Start Debugging (GDB/MI, optional OpenOCD)"),
+    ("debug_local", "Start Local Host Debugging (GDB/MI)"),
+    ("debug_qemu", "Start Simulated Debugging (QEMU + GDB/MI)"),
     ("debug_stop", "Stop Debugging"),
     ("continue", "Debug Continue"),
     ("interrupt", "Debug Interrupt"),
     ("step", "Debug Step"),
     ("next", "Debug Next"),
+    ("finish", "Debug Finish (Step Out)"),
+    ("stepi", "Debug Step Instruction"),
+    ("nexti", "Debug Next Instruction"),
     ("breakpoint", "Debug Breakpoint at Current Line"),
     ("break_delete", "Debug Remove Breakpoint (ID)"),
     ("backtrace", "Debug Backtrace"),
+    ("vars", "Debug Local Variables"),
+    ("threads", "Debug Threads"),
     ("registers", "Debug Registers"),
     ("settings", "Show Settings"),
     ("compilers", "Show Compilers Selected for This Project"),
@@ -149,17 +170,28 @@ const COMMANDS: &[(&str, &str)] = &[
 ];
 /// A language server process, or why it is not available this session.
 enum LspSlot {
-    Running(lsp::Client),
+    Running(Box<lsp::Client>),
     Failed,
 }
 
-/// Language-server language id of a document (`rust`, `c`, `cpp`, `zig`, `fortran`, `r`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LspNavKind {
+    Definition,
+    Hover,
+    References,
+    Rename,
+    SignatureHelp,
+}
+
+/// Language-server language id of a document (`rust`, `c`, `cpp`, `zig`, `python`, `go`, `fortran`, `r`).
 fn lsp_language(path: Option<&Path>) -> Option<&'static str> {
     match language_of(path) {
         "rust" => Some("rust"),
         "c" => Some("c"),
         "cpp" => Some("cpp"),
         "zig" => Some("zig"),
+        "python" => Some("python"),
+        "go" => Some("go"),
         "fortran" => Some("fortran"),
         "r" => Some("r"),
         _ => None,
@@ -189,13 +221,33 @@ impl Area {
             && (self.y..self.y.saturating_add(self.height)).contains(&row)
     }
 }
-/// Where the explorer, editor text, AI panel and bottom panel were drawn.
-#[derive(Debug, Clone, Copy, Default)]
+/// Action associated with a clickable tab region in row 1.
+#[derive(Debug, Clone, Copy)]
+enum TabHit {
+    Doc(usize),
+    CloseDoc(usize),
+    Binary,
+}
+
+/// Floating hover documentation card rendered over the editor.
+#[derive(Debug, Clone)]
+struct HoverCard {
+    text: String,
+    anchor: (u16, u16),
+    doc: usize,
+    cursor: usize,
+}
+
+/// Where the explorer, editor text, tabs, popups, AI panel and bottom panel were drawn.
+#[derive(Debug, Clone, Default)]
 struct Hits {
     tree: Option<Area>,
     editor: Option<Area>,
     assistant: Option<Area>,
     bottom: Option<Area>,
+    tabs: Vec<(Area, TabHit)>,
+    panel_tabs: Vec<(Area, Panel)>,
+    popup: Option<(Area, usize, usize)>, // (area, item_rows, first_index)
 }
 
 /// Current keyboard destination. Insert-mode text is never interpreted as a command name.
@@ -225,6 +277,7 @@ enum Panel {
     Terminal,
 }
 impl Panel {
+    #[allow(dead_code)]
     fn name(self) -> &'static str {
         match self {
             Self::Problems => "PROBLEMS",
@@ -250,6 +303,42 @@ impl Panel {
             Self::Help | Self::Terminal => Self::Problems,
         }
     }
+    fn prev(self) -> Self {
+        match self {
+            Self::Problems => Self::Help,
+            Self::Build => Self::Problems,
+            Self::Tasks => Self::Build,
+            Self::Serial => Self::Tasks,
+            Self::Debug => Self::Serial,
+            Self::Tools => Self::Debug,
+            Self::Settings => Self::Tools,
+            Self::Help | Self::Terminal => Self::Settings,
+        }
+    }
+    fn short_name(self) -> &'static str {
+        match self {
+            Self::Problems => "PROBLEMS",
+            Self::Build => "BUILD",
+            Self::Tasks => "TASKS",
+            Self::Serial => "SERIAL",
+            Self::Debug => "DEBUG",
+            Self::Tools => "TOOLS",
+            Self::Settings => "SETTINGS",
+            Self::Help => "HELP",
+            Self::Terminal => "TERM",
+        }
+    }
+    const ALL: [Self; 9] = [
+        Self::Problems,
+        Self::Build,
+        Self::Tasks,
+        Self::Serial,
+        Self::Debug,
+        Self::Terminal,
+        Self::Tools,
+        Self::Settings,
+        Self::Help,
+    ];
 }
 struct TreeRow {
     entry: Entry,
@@ -301,7 +390,9 @@ enum InputKind {
     NewFile,
     NewDirectory,
     Rename(PathBuf),
+    RenameSymbol,
     Search(bool),
+    ReplaceInFile,
     SerialSend,
     SerialPort,
     SerialExport,
@@ -376,8 +467,32 @@ pub struct Workspace {
     startup_installer: Option<std::sync::mpsc::Receiver<StartupInstallMsg>>,
     /// Live animated progress state while a toolchain archive is downloading/verifying/unpacking.
     install_state: Option<InstallState>,
-    /// Reads multi-line compiler diagnostics (gfortran) across output lines.
-    diag_parser: core::diagnostics::Parser,
+    /// Reads multi-line compiler diagnostics across output lines per stream (`[stdout, stderr]`).
+    diag_parsers: [core::diagnostics::Parser; 2],
+    /// Separate project search results (kept distinct from build problems).
+    search_results: Vec<Diagnostic>,
+    /// Background pure-Rust project search receiver (used when `rg` is absent).
+    search_rx: Option<Receiver<Vec<Diagnostic>>>,
+    /// Show hidden dotfiles in Explorer.
+    show_hidden: bool,
+    /// Incremental lexical project index (symbols for fallback nav & autocomplete).
+    project_index: core::index::ProjectIndex,
+    /// Recursive workspace file cache for `Ctrl+P` (capped at 5000 entries).
+    workspace_files: Vec<PathBuf>,
+    /// Editor mouse drag anchor byte offset for Visual click-drag selection.
+    editor_drag_anchor: Option<usize>,
+    /// Jump history stack for `gd`/`F12` and `Ctrl+O`.
+    jump_stack: Vec<(PathBuf, usize)>,
+    /// Floating hover card returned by `K` / `:hover`.
+    hover_card: Option<HoverCard>,
+    /// Active function signature hint shown in the editor footer.
+    signature_hint: Option<String>,
+    /// Last clicked problem row for double-click jump in `Panel::Problems`.
+    last_problem_click: Option<(usize, Instant)>,
+    /// Pending LSP request IDs for non-completion features (so replies correlate cleanly).
+    lsp_nav_requests: BTreeMap<u64, LspNavKind>,
+    /// Merged key bindings (`user.keys` overridden by project `config.keys`).
+    merged_keys: BTreeMap<String, String>,
     build_log: Log,
     task_log: Log,
     serial_log: Log,
@@ -396,6 +511,14 @@ pub struct Workspace {
     debug_breakpoints: String,
     debug_stack: String,
     debug_registers: String,
+    debug_variables: String,
+    debug_threads: String,
+    debug_memory: String,
+    debug_watch_eval: String,
+    debug_svd_view: String,
+    svd: Option<(PathBuf, embedide_core::svd::SvdDevice)>,
+    pending_svd_read: Option<u64>,
+    last_debug_config: Option<embedide_core::config::DebugConfig>,
     assistant: Assistant,
     assistant_visible: bool,
     terminal: Option<TerminalPane>,
@@ -698,7 +821,13 @@ impl Workspace {
         };
         let target = (!config.targets.is_empty()).then_some(0);
         let (user, manifest, mut config_notes) = load_configs(&root);
-        config_notes.extend(unknown_key_commands(&config));
+        let mut config = config;
+        apply_manifest_debug(&mut config.debug, manifest.as_ref());
+        let mut merged_keys = user.keys.clone();
+        merged_keys.extend(config.keys.clone());
+        config_notes.extend(unknown_key_commands_map(&merged_keys));
+        let workspace_files = collect_workspace_files(&root, 5000);
+        let project_index = core::index::ProjectIndex::load_or_new(&root);
         let profile = match &manifest {
             Some(m) if m.profiles.contains_key("debug") || m.profiles.is_empty() => "debug".into(),
             Some(m) => m
@@ -736,7 +865,22 @@ impl Workspace {
             installer: None,
             startup_installer: None,
             install_state: None,
-            diag_parser: core::diagnostics::Parser::default(),
+            diag_parsers: [
+                core::diagnostics::Parser::default(),
+                core::diagnostics::Parser::default(),
+            ],
+            search_results: Vec::new(),
+            search_rx: None,
+            show_hidden: false,
+            project_index,
+            workspace_files,
+            editor_drag_anchor: None,
+            jump_stack: Vec::new(),
+            hover_card: None,
+            signature_hint: None,
+            last_problem_click: None,
+            lsp_nav_requests: BTreeMap::new(),
+            merged_keys,
             build_log: Log::default(),
             task_log: Log::default(),
             serial_log: Log::default(),
@@ -755,6 +899,14 @@ impl Workspace {
             debug_breakpoints: String::new(),
             debug_stack: String::new(),
             debug_registers: String::new(),
+            debug_variables: String::new(),
+            debug_threads: String::new(),
+            debug_memory: String::new(),
+            debug_watch_eval: String::new(),
+            debug_svd_view: String::new(),
+            svd: None,
+            pending_svd_read: None,
+            last_debug_config: None,
             assistant,
             assistant_visible: true,
             terminal: None,
@@ -894,7 +1046,9 @@ impl Workspace {
         let mut keymap = Keymap::default();
         keymap.set_host_commands(true);
         editor.set_keymap(keymap);
-        editor.set_indent(indent_style(&self.config, editor.state()));
+        editor.set_indent(
+            indent_style(&self.config, editor.state()).with_auto_pairs(self.user.editor.auto_pairs),
+        );
         let mut doc = TuiEditor::new(editor, self.size.0, self.size.1);
         doc.viewport.set_tab_width(self.config.tab_width);
         doc.viewport
@@ -921,6 +1075,7 @@ impl Workspace {
         }
     }
     /// Compiler chosen for the active document's language, for the status bar.
+    #[allow(dead_code)]
     fn compiler_label(&self, language: &str) -> String {
         if self.manifest.is_none() {
             return "no embedide.toml".into();
@@ -1151,6 +1306,158 @@ impl Workspace {
                 self.binary_mode(name);
                 Ok(())
             }
+            "debug-local" => {
+                if !arg.is_empty() {
+                    self.config.debug.elf = arg.into();
+                }
+                self.command("debug_local")
+            }
+            "watch" if !arg.is_empty() => {
+                self.debug_command(DebugCommand::Watch(arg.into()))
+                    .map_err(service_error)?;
+                self.show_panel(Panel::Debug);
+                Ok(())
+            }
+            "mem" if !arg.is_empty() => {
+                let mut parts = arg.split_whitespace();
+                let addr_str = parts.next().unwrap_or("0");
+                let addr = if let Some(hex) = addr_str
+                    .strip_prefix("0x")
+                    .or_else(|| addr_str.strip_prefix("0X"))
+                {
+                    u64::from_str_radix(hex, 16).map_err(service_error)?
+                } else {
+                    addr_str.parse::<u64>().map_err(service_error)?
+                };
+                let count = parts
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(64);
+                self.debug_command(DebugCommand::ReadMemory { addr, count })
+                    .map_err(service_error)?;
+                self.show_panel(Panel::Debug);
+                Ok(())
+            }
+            "svd" if !arg.is_empty() => {
+                let p = if Path::new(arg).is_absolute() {
+                    PathBuf::from(arg)
+                } else {
+                    self.root.join(arg)
+                };
+                let dev = embedide_core::svd::SvdDevice::from_file(&p).map_err(service_error)?;
+                let count = dev.peripherals.len();
+                self.debug_svd_view = format!("Loaded SVD {} ({count} peripherals)", dev.name);
+                self.notification = self.debug_svd_view.clone();
+                self.svd = Some((p, dev));
+                self.show_panel(Panel::Debug);
+                Ok(())
+            }
+            "periph" if !arg.is_empty() => {
+                let Some((_, dev)) = &self.svd else {
+                    return Err(service_error("Load an SVD file first with :svd <path>"));
+                };
+                let p = dev
+                    .find_peripheral(arg)
+                    .ok_or_else(|| service_error(format!("Unknown peripheral '{arg}'")))?;
+                let regs: Vec<String> = p
+                    .registers
+                    .iter()
+                    .take(12)
+                    .map(|r| format!("{}(+0x{:x})", r.name, r.address_offset))
+                    .collect();
+                self.debug_svd_view = format!(
+                    "{} @ 0x{:08x} [{} regs]: {}",
+                    p.name,
+                    p.base_address,
+                    p.registers.len(),
+                    regs.join(", ")
+                );
+                self.show_panel(Panel::Debug);
+                Ok(())
+            }
+            "reg" if !arg.is_empty() => {
+                let Some((_, dev)) = &self.svd else {
+                    return Err(service_error("Load an SVD file first with :svd <path>"));
+                };
+                let resolved =
+                    if let Some(hex) = arg.strip_prefix("0x").or_else(|| arg.strip_prefix("0X")) {
+                        let addr = u64::from_str_radix(hex, 16).map_err(service_error)?;
+                        dev.lookup_address(addr)
+                    } else {
+                        dev.find_register(arg).into_iter().next()
+                    }
+                    .ok_or_else(|| service_error(format!("Register '{arg}' not found in SVD")))?;
+                if self.debug.is_some() {
+                    let bytes = usize::try_from(resolved.size.max(8).div_ceil(8))
+                        .unwrap_or(4)
+                        .clamp(1, 8);
+                    self.pending_svd_read = Some(resolved.absolute_address);
+                    self.debug_svd_view = format!(
+                        "Reading {}.{} @ 0x{:08x} ({}b, read-only)...",
+                        resolved.peripheral,
+                        resolved.register,
+                        resolved.absolute_address,
+                        resolved.size
+                    );
+                    self.debug_command(DebugCommand::ReadMemory {
+                        addr: resolved.absolute_address,
+                        count: bytes,
+                    })
+                    .map_err(service_error)?;
+                } else {
+                    let fnames: Vec<String> = resolved
+                        .fields
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "{}[{}:{}]",
+                                f.name,
+                                f.bit_offset + f.bit_width.saturating_sub(1),
+                                f.bit_offset
+                            )
+                        })
+                        .collect();
+                    self.debug_svd_view = format!(
+                        "{}.{} @ 0x{:08x} ({}b, access={:?}, reset={:?}) fields: {}",
+                        resolved.peripheral,
+                        resolved.register,
+                        resolved.absolute_address,
+                        resolved.size,
+                        resolved.access,
+                        resolved.reset_value,
+                        fnames.join(", ")
+                    );
+                }
+                self.show_panel(Panel::Debug);
+                Ok(())
+            }
+            "eval" if !arg.is_empty() => {
+                embedide_core::debug::validate_readonly_expr(arg).map_err(service_error)?;
+                self.debug_command(DebugCommand::Evaluate(arg.into()))
+                    .map_err(service_error)?;
+                self.show_panel(Panel::Debug);
+                Ok(())
+            }
+            "debug-restart" => {
+                if self.debug.is_some() {
+                    return Err(service_error("Stop the active debug session first"));
+                }
+                let Some(cfg) = self.last_debug_config.clone() else {
+                    return Err(service_error("No previous debug session to restart"));
+                };
+                self.config.debug = cfg;
+                self.dialog = Some(Dialog::Confirm {
+                    text: format!(
+                        "Restart GDB {:?} (mode={}, elf={:?}, remote={:?})? y confirms; Esc cancels.",
+                        self.config.debug.gdb,
+                        self.config.debug.mode,
+                        self.config.debug.elf,
+                        self.config.debug.remote
+                    ),
+                    action: Confirm::Debug,
+                });
+                Ok(())
+            }
             "makefile" | "makefile!" => {
                 let output = if arg.is_empty() {
                     PathBuf::from("Makefile")
@@ -1161,6 +1468,68 @@ impl Workspace {
             }
             "autosave" => self.configure_auto_save(arg),
             "livecheck" => self.configure_live_check(arg),
+            "set" => match arg.trim() {
+                "rnu" | "relativenumber" => {
+                    self.user.editor.relative_line_numbers = true;
+                    self.notification = "Relative line numbers enabled".into();
+                    Ok(())
+                }
+                "nornu" | "norelativenumber" => {
+                    self.user.editor.relative_line_numbers = false;
+                    self.notification = "Relative line numbers disabled".into();
+                    Ok(())
+                }
+                "autopairs" => {
+                    self.user.editor.auto_pairs = true;
+                    for doc in &mut self.documents {
+                        let st = doc.session.editor.state().indent().with_auto_pairs(true);
+                        doc.session.editor.set_indent(st);
+                    }
+                    self.notification = "Auto-pairs enabled".into();
+                    Ok(())
+                }
+                "noautopairs" => {
+                    self.user.editor.auto_pairs = false;
+                    for doc in &mut self.documents {
+                        let st = doc.session.editor.state().indent().with_auto_pairs(false);
+                        doc.session.editor.set_indent(st);
+                    }
+                    self.notification = "Auto-pairs disabled".into();
+                    Ok(())
+                }
+                other => Err(service_error(format!(
+                    "Unknown :set option {other:?} (rnu, nornu, autopairs, noautopairs)"
+                ))),
+            },
+            "rnu" => {
+                self.user.editor.relative_line_numbers = !self.user.editor.relative_line_numbers;
+                self.notification = if self.user.editor.relative_line_numbers {
+                    "Relative line numbers enabled"
+                } else {
+                    "Relative line numbers disabled"
+                }
+                .into();
+                Ok(())
+            }
+            sub if sub.starts_with("s/") || sub.starts_with("%s/") => {
+                let all_lines = sub.starts_with("%s/");
+                let body = if all_lines { &sub[3..] } else { &sub[2..] };
+                let parts: Vec<&str> = split_escaped_slash(body);
+                if parts.len() < 2 {
+                    return Err(service_error(
+                        "Usage: :s/find/replace/[g] or :%s/find/replace/[g]",
+                    ));
+                }
+                let global = parts.get(2).is_some_and(|f| f.contains('g'));
+                let count = self.documents[self.active]
+                    .session
+                    .editor
+                    .substitute(parts[0], parts[1], global, all_lines)
+                    .map_err(service_error)?;
+                self.after_editor_input();
+                self.notification = format!("Replaced {count} occurrence(s)");
+                Ok(())
+            }
             line if !line.is_empty()
                 && line.bytes().all(|b| b.is_ascii_digit())
                 && arg.is_empty() =>
@@ -1463,7 +1832,9 @@ impl Workspace {
         }
         self.binary_active = false;
         self.focus = Focus::Editor;
+        self.hover_card = None;
         self.notification = format!("Opened {}", path.display());
+        self.ensure_lsp_for_active(false);
         self.schedule_live_check(true);
         Ok(())
     }
@@ -1501,10 +1872,19 @@ impl Workspace {
             root: &Path,
             dir: &Path,
             depth: usize,
+            show_hidden: bool,
             expanded: &std::collections::HashSet<PathBuf>,
             tree: &mut Vec<TreeRow>,
         ) -> core::Result<()> {
             for entry in explorer::read_directory(root, dir)? {
+                let is_hidden = entry
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'));
+                if is_hidden && !show_hidden {
+                    continue;
+                }
                 let open = entry.directory && !entry.symlink && expanded.contains(&entry.path);
                 let path = entry.path.clone();
                 tree.push(TreeRow {
@@ -1514,7 +1894,7 @@ impl Workspace {
                 });
                 if open && tree.len() < 20000 {
                     let at = tree.len() - 1;
-                    if fill(root, &path, depth + 1, expanded, tree).is_ok() {
+                    if fill(root, &path, depth + 1, show_hidden, expanded, tree).is_ok() {
                         tree[at].expanded = true;
                     } else {
                         tree.truncate(at + 1);
@@ -1534,7 +1914,15 @@ impl Workspace {
             .get(self.selected)
             .map(|row| row.entry.path.clone());
         let mut tree = Vec::new();
-        fill(&self.root, &self.root, 0, &expanded, &mut tree)?;
+        fill(
+            &self.root,
+            &self.root,
+            0,
+            self.show_hidden,
+            &expanded,
+            &mut tree,
+        )?;
+        self.workspace_files = collect_workspace_files(&self.root, 5000);
         self.tree = tree;
         self.selected = selected
             .and_then(|path| self.tree.iter().position(|row| row.entry.path == path))
@@ -1708,7 +2096,9 @@ impl Workspace {
         }
         prepared.begin().map_err(|e| service_error(e.0))?;
         self.problems.clear();
-        self.diag_parser.reset();
+        for p in &mut self.diag_parsers {
+            p.reset();
+        }
         self.build_log.clear();
         self.problem = 0;
         for s in &prepared.toolchains {
@@ -1758,7 +2148,8 @@ impl Workspace {
         })
     }
     fn close_document(&mut self) {
-        self.popup = None;
+        self.dismiss_popup();
+        self.hover_card = None;
         if let Some(path) = self.editor().state().path().map(Path::to_path_buf) {
             for slot in self.lsp.values_mut() {
                 if let LspSlot::Running(client) = slot {
@@ -1803,7 +2194,9 @@ impl Workspace {
                 self.start_plan(plan, Operation::Build)
                     .map_err(service_error)?;
                 self.problems.clear();
-                self.diag_parser.reset();
+                for p in &mut self.diag_parsers {
+                    p.reset();
+                }
                 self.build_log.clear();
                 self.problem = 0;
             }
@@ -1913,11 +2306,97 @@ impl Workspace {
             "lsp_restart" => {
                 self.lsp.clear();
                 self.lsp_diagnostics.clear();
+                self.lsp_nav_requests.clear();
+                self.signature_hint = None;
+                self.hover_card = None;
                 if let Some(popup) = &mut self.popup {
                     popup.request = None;
                 }
-                self.notification =
-                    "Language servers stopped; they start again on the next completion".into();
+                self.notification = "Language servers stopped; restarting for active file".into();
+                self.ensure_lsp_for_active(false);
+            }
+            "goto_definition" => self.request_lsp_nav(LspNavKind::Definition),
+            "jump_back" => {
+                if let Some((path, offset)) = self.jump_stack.pop() {
+                    self.open_file(&path)?;
+                    let clamped = offset.min(self.editor().state().buffer().byte_len());
+                    let _ = self.documents[self.active]
+                        .session
+                        .editor
+                        .set_cursor(clamped);
+                    self.notification = format!("Jumped back to {}", path.display());
+                } else {
+                    self.notification = "Jump stack empty".into();
+                }
+            }
+            "hover" => self.request_lsp_nav(LspNavKind::Hover),
+            "references" => self.request_lsp_nav(LspNavKind::References),
+            "rename_symbol" => self.input(
+                "Rename symbol to: new identifier (Enter renames; Esc cancels)",
+                InputKind::RenameSymbol,
+            ),
+            "find_in_file" => {
+                if self.viewing_binary() {
+                    self.notification = "Press / inside HEX/DISASM view to search".into();
+                } else {
+                    self.focus = Focus::Editor;
+                    let _ = self.documents[self.active].handle(Event::Key(KeyEvent::new(
+                        KeyCode::Char('/'),
+                        KeyModifiers::NONE,
+                    )));
+                }
+            }
+            "replace_in_file" => self.input(
+                "Replace in file: find/replace[/g] (Esc cancels)",
+                InputKind::ReplaceInFile,
+            ),
+            "prev_document" => {
+                self.dismiss_popup();
+                if self.binary_active {
+                    self.binary_active = false;
+                    self.active = self.documents.len().saturating_sub(1);
+                } else if self.active == 0 && self.binary.is_some() {
+                    self.binary_active = true;
+                } else {
+                    self.active = self
+                        .active
+                        .checked_sub(1)
+                        .unwrap_or(self.documents.len().saturating_sub(1));
+                }
+                self.focus = Focus::Editor;
+            }
+            "next_document" => {
+                self.dismiss_popup();
+                if self.binary_active {
+                    self.binary_active = false;
+                    self.active = 0;
+                } else if self.active + 1 == self.documents.len() && self.binary.is_some() {
+                    self.binary_active = true;
+                } else {
+                    self.active = (self.active + 1) % self.documents.len();
+                }
+                self.focus = Focus::Editor;
+            }
+            "prev_panel" => {
+                self.panel = self.panel.prev();
+                self.panel_visible = true;
+                if self.panel == Panel::Terminal {
+                    self.ensure_terminal()?;
+                    self.focus = Focus::Terminal;
+                } else {
+                    self.focus = Focus::Panel;
+                }
+                self.panel_scroll = 0;
+            }
+            "toggle_hidden" => {
+                self.show_hidden = !self.show_hidden;
+                self.refresh().map_err(service_error)?;
+                self.notification = if self.show_hidden {
+                    "Showing hidden dotfiles"
+                } else {
+                    "Hiding dotfiles"
+                }
+                .into();
             }
             "mouse" => {
                 self.mouse = !self.mouse;
@@ -2235,7 +2714,46 @@ impl Workspace {
                         "Stop tasks/serial before starting hardware debugging",
                     ));
                 }
+                self.config.debug.mode = "remote".into();
                 self.dialog = Some(Dialog::Confirm { text: format!("Start GDB {:?}, ELF {:?}, remote {:?}, OpenOCD {:?}, configs {:?}? Project configs execute code. y confirms; Esc cancels.", self.config.debug.gdb, self.config.debug.elf, self.config.debug.remote, self.config.debug.openocd, self.config.debug.configs), action: Confirm::Debug });
+            }
+            "debug_local" => {
+                if self.debug.is_some() {
+                    return Err(service_error("Debugger is already active"));
+                }
+                if self.operation.is_some() || self.serial.is_some() {
+                    return Err(service_error("Stop tasks/serial before starting debugging"));
+                }
+                self.config.debug.mode = "local".into();
+                self.dialog = Some(Dialog::Confirm {
+                    text: format!(
+                        "Start local GDB {:?} on ELF {:?}? y confirms; Esc cancels.",
+                        self.config.debug.gdb, self.config.debug.elf
+                    ),
+                    action: Confirm::Debug,
+                });
+            }
+            "debug_qemu" => {
+                if self.debug.is_some() {
+                    return Err(service_error("Debugger is already active"));
+                }
+                if self.operation.is_some() || self.serial.is_some() {
+                    return Err(service_error(
+                        "Stop tasks/serial before starting QEMU simulation",
+                    ));
+                }
+                self.config.debug.mode = "qemu".into();
+                self.dialog = Some(Dialog::Confirm {
+                    text: format!(
+                        "Start SIMULATED QEMU {:?} (args {:?}, gdb {:?}, ELF {:?}, remote {:?})? No physical hardware touched. y confirms; Esc cancels.",
+                        self.config.debug.qemu,
+                        self.config.debug.qemu_args,
+                        self.config.debug.gdb,
+                        self.config.debug.elf,
+                        self.config.debug.remote
+                    ),
+                    action: Confirm::Debug,
+                });
             }
             "debug_stop" => {
                 self.debug = None;
@@ -2254,8 +2772,27 @@ impl Workspace {
             "next" => self
                 .debug_command(DebugCommand::Next)
                 .map_err(service_error)?,
+            "finish" => self
+                .debug_command(DebugCommand::Finish)
+                .map_err(service_error)?,
+            "stepi" => self
+                .debug_command(DebugCommand::StepInstruction)
+                .map_err(service_error)?,
+            "nexti" => self
+                .debug_command(DebugCommand::NextInstruction)
+                .map_err(service_error)?,
             "backtrace" => {
                 self.debug_command(DebugCommand::Backtrace)
+                    .map_err(service_error)?;
+                self.show_panel(Panel::Debug);
+            }
+            "vars" => {
+                self.debug_command(DebugCommand::Variables)
+                    .map_err(service_error)?;
+                self.show_panel(Panel::Debug);
+            }
+            "threads" => {
+                self.debug_command(DebugCommand::Threads)
                     .map_err(service_error)?;
                 self.show_panel(Panel::Debug);
             }
@@ -2285,11 +2822,15 @@ impl Workspace {
                 self.config = NativeConfig::load(&self.root).map_err(service_error)?;
                 self.mouse = self.config.mouse;
                 let (user, manifest, notes) = load_configs(&self.root);
+                apply_manifest_debug(&mut self.config.debug, manifest.as_ref());
+                self.merged_keys = user.keys.clone();
+                self.merged_keys.extend(self.config.keys.clone());
                 self.assistant = Assistant::new(user.ai.clone());
                 self.user = user;
                 self.manifest = manifest;
                 self.config_notes = notes;
-                self.config_notes.extend(unknown_key_commands(&self.config));
+                self.config_notes
+                    .extend(unknown_key_commands_map(&self.merged_keys));
                 self.select_compilers();
                 self.target = self.target.filter(|i| *i < self.config.targets.len());
                 let valid_profile = match &self.manifest {
@@ -2321,6 +2862,13 @@ impl Workspace {
                 }
                 for doc in &mut self.documents {
                     doc.viewport.set_tab_width(self.config.tab_width);
+                    let st = doc
+                        .session
+                        .editor
+                        .state()
+                        .indent()
+                        .with_auto_pairs(self.user.editor.auto_pairs);
+                    doc.session.editor.set_indent(st);
                 }
                 self.notification = "Settings reloaded; active hardware sessions retain their original configuration".into();
             }
@@ -2335,11 +2883,19 @@ impl Workspace {
             "help" => self.show_panel(Panel::Help),
             "close" if self.viewing_binary() => self.close_binary(),
             "close" => {
+                let dirty_last_binary = self.documents.len() == 1
+                    && self.binary.as_ref().is_some_and(|b| b.file.is_modified());
                 if self.editor().state().is_modified() {
                     self.dialog = Some(Dialog::Confirm {
                         text: "Discard unsaved changes in this document? y confirms; Esc cancels."
                             .into(),
                         action: Confirm::Close,
+                    });
+                } else if dirty_last_binary {
+                    self.dialog = Some(Dialog::Confirm {
+                        text: "Discard ALL unsaved binary edits and quit? y confirms; Esc cancels."
+                            .into(),
+                        action: Confirm::Quit,
                     });
                 } else {
                     self.close_document();
@@ -2414,9 +2970,44 @@ impl Workspace {
         Ok(())
     }
     fn choices(&self, query: &str) -> Vec<(String, String)> {
+        let binding_for = |cmd_id: &str| -> String {
+            if let Some((_, chord)) = self
+                .merged_keys
+                .iter()
+                .find(|(id, _)| id.as_str() == cmd_id)
+            {
+                return format!(" [{chord}]");
+            }
+            let def = match cmd_id {
+                "help" => "F1",
+                "explorer" => "F2",
+                "problems" => "F3",
+                "panel" => "F4",
+                "prev_panel" => "Shift+F4",
+                "build" => "F5",
+                "focus" => "F6",
+                "rename_symbol" => "Shift+F6",
+                "check" => "F7",
+                "cancel" => "F8",
+                "target" => "F9",
+                "next_document" => "F10",
+                "prev_document" => "Shift+F10",
+                "goto_definition" => "F12",
+                "references" => "Shift+F12",
+                "find" => "Ctrl+P",
+                "find_in_file" => "Ctrl+F",
+                "replace_in_file" => "Ctrl+H",
+                "search" => "Ctrl+Shift+F",
+                "suggest" => "Ctrl+Space",
+                "close" => "Ctrl+W",
+                "quit" => "Ctrl+Q",
+                _ => return String::new(),
+            };
+            format!(" [{def}]")
+        };
         let mut choices: Vec<_> = COMMANDS
             .iter()
-            .map(|(id, label)| (id.to_string(), label.to_string()))
+            .map(|(id, label)| (id.to_string(), format!("{label}{}", binding_for(id))))
             .collect();
         choices.extend(self.asm_labels().into_iter().map(|l| {
             (
@@ -2450,38 +3041,65 @@ impl Workspace {
                 .keys()
                 .map(|name| (format!("task:{name}"), format!("task: {name}"))),
         );
-        choices.extend(
-            self.tree
-                .iter()
-                .enumerate()
-                .filter(|(_, row)| !row.entry.symlink)
-                .map(|(i, row)| {
-                    let relative = row
-                        .entry
-                        .path
-                        .strip_prefix(&self.root)
-                        .unwrap_or(&row.entry.path)
-                        .display();
-                    (
-                        if row.entry.directory {
-                            format!("tree:{i}")
-                        } else {
-                            format!("file:{}", row.entry.path.display())
-                        },
-                        format!(
-                            "file: {relative}{}",
-                            if row.entry.directory {
-                                "/ [expand/collapse]"
-                            } else {
-                                ""
-                            }
-                        ),
-                    )
-                }),
-        );
-        let query = query.to_lowercase();
-        choices.retain(|(_, name)| name.to_lowercase().contains(&query));
-        choices
+        let mut listed = std::collections::HashSet::new();
+        for (i, row) in self.tree.iter().enumerate() {
+            if row.entry.symlink {
+                continue;
+            }
+            listed.insert(row.entry.path.clone());
+            let relative = row
+                .entry
+                .path
+                .strip_prefix(&self.root)
+                .unwrap_or(&row.entry.path)
+                .display();
+            choices.push((
+                if row.entry.directory {
+                    format!("tree:{i}")
+                } else {
+                    format!("file:{}", row.entry.path.display())
+                },
+                format!(
+                    "file: {relative}{}",
+                    if row.entry.directory {
+                        "/ [expand/collapse]"
+                    } else {
+                        ""
+                    }
+                ),
+            ));
+        }
+        for path in &self.workspace_files {
+            if listed.contains(path) {
+                continue;
+            }
+            let relative = path.strip_prefix(&self.root).unwrap_or(path).display();
+            choices.push((
+                format!("file:{}", path.display()),
+                format!("file: {relative}"),
+            ));
+        }
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return choices;
+        }
+        let mut scored: Vec<(i32, (String, String))> = choices
+            .into_iter()
+            .filter_map(|(id, label)| {
+                let s_label = fuzzy_score(&label, &q);
+                let s_id = fuzzy_score(&id, &q);
+                let best = s_label.into_iter().chain(s_id).max()?;
+                // Exact substring matches beat scattered fuzzy matches.
+                let bonus = if label.to_lowercase().contains(&q) || id.to_lowercase().contains(&q) {
+                    100
+                } else {
+                    0
+                };
+                Some((best + bonus, (id, label)))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1 .1.len().cmp(&b.1 .1.len())));
+        scored.into_iter().map(|(_, item)| item).collect()
     }
     fn submit_input(&mut self, kind: InputKind, text: String) -> Result<(), FrontendError> {
         match kind {
@@ -2501,48 +3119,78 @@ impl Workspace {
                 explorer::rename(&self.root, &source, &text).map_err(service_error)?;
                 self.refresh().map_err(service_error)?;
             }
+            InputKind::RenameSymbol => {
+                let new_name = text.trim();
+                if new_name.is_empty() || !new_name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                {
+                    return Err(service_error("New symbol name must be a valid identifier"));
+                }
+                self.request_lsp_rename(new_name);
+            }
+            InputKind::ReplaceInFile => {
+                let parts = split_escaped_slash(&text);
+                if parts.len() < 2 {
+                    return Err(service_error("Usage: find/replace[/g]"));
+                }
+                let global = parts.get(2).is_some_and(|f| f.contains('g'));
+                let count = self.documents[self.active]
+                    .session
+                    .editor
+                    .substitute(parts[0], parts[1], global, true)
+                    .map_err(service_error)?;
+                self.after_editor_input();
+                self.notification = format!("Replaced {count} occurrence(s)");
+            }
             InputKind::Search(ignore_case) => {
                 if text.is_empty() {
                     return Err(service_error("Search text must not be empty"));
                 }
-                let mut args = vec![
-                    "--json".into(),
-                    "--fixed-strings".into(),
-                    "--max-count".into(),
-                    "100".into(),
-                    "--max-columns".into(),
-                    "4096".into(),
-                    "--glob".into(),
-                    "!target/**".into(),
-                    "--glob".into(),
-                    "!.embedide-build/**".into(),
-                ];
-                if ignore_case {
-                    args.push("--ignore-case".into());
-                }
-                args.extend(["--".into(), text, ".".into()]);
-                let program = self.config.tools.get("rg").cloned().unwrap_or("rg".into());
-                if program == "rg"
-                    && !core::toolchains()
-                        .iter()
-                        .any(|tool| tool.name == "rg" && tool.path.is_some())
-                {
-                    return Err(service_error(
-                        "Project search requires ripgrep (rg); install it or set native.tools.rg",
-                    ));
-                }
-                self.start_plan(
-                    BuildPlan {
-                        directory: self.root.clone(),
-                        system: BuildSystem::Make,
-                        steps: vec![ProcessSpec { program, args }],
-                    },
-                    Operation::Search,
-                )
-                .map_err(service_error)?;
-                self.problems.clear();
-                self.diag_parser.reset();
+                self.search_results.clear();
                 self.problem = 0;
+                let program = self.config.tools.get("rg").cloned().unwrap_or("rg".into());
+                let has_rg = program != "rg"
+                    || core::toolchains()
+                        .iter()
+                        .any(|tool| tool.name == "rg" && tool.path.is_some());
+                if has_rg {
+                    let mut args = vec![
+                        "--json".into(),
+                        "--fixed-strings".into(),
+                        "--max-count".into(),
+                        "100".into(),
+                        "--max-columns".into(),
+                        "4096".into(),
+                        "--glob".into(),
+                        "!target/**".into(),
+                        "--glob".into(),
+                        "!.embedide-build/**".into(),
+                    ];
+                    if ignore_case {
+                        args.push("--ignore-case".into());
+                    }
+                    args.extend(["--".into(), text, ".".into()]);
+                    self.start_plan(
+                        BuildPlan {
+                            directory: self.root.clone(),
+                            system: BuildSystem::Make,
+                            steps: vec![ProcessSpec { program, args }],
+                        },
+                        Operation::Search,
+                    )
+                    .map_err(service_error)?;
+                } else {
+                    // Pure-Rust fallback search when ripgrep is not installed.
+                    let root = self.root.clone();
+                    let query = text;
+                    let (tx, rx) = mpsc::channel();
+                    self.search_rx = Some(rx);
+                    thread::spawn(move || {
+                        let hits = fallback_project_search(&root, &query, ignore_case, 200);
+                        let _ = tx.send(hits);
+                    });
+                    self.show_panel(Panel::Problems);
+                    self.notification = "Searching project (built-in Rust fallback)...".into();
+                }
             }
             InputKind::SerialSend => self
                 .serial
@@ -2627,6 +3275,7 @@ impl Workspace {
                     .map_err(service_error)?;
             }
             Confirm::Debug => {
+                self.last_debug_config = Some(self.config.debug.clone());
                 self.debug = Some(
                     DebugSession::start(&self.root, &self.config.debug).map_err(service_error)?,
                 );
@@ -2748,12 +3397,19 @@ impl Workspace {
             } else {
                 return None;
             }
+        } else if key.modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT {
+            match key.code {
+                KeyCode::Char(ch) => format!("ctrl+shift+{}", ch.to_ascii_lowercase()),
+                _ => return None,
+            }
         } else if key.modifiers.contains(KeyModifiers::CONTROL) {
             // Ctrl+Alt+<letter> stays Ctrl+<letter>: a legacy terminal turns Esc
             // followed quickly by Ctrl+S (one read, e.g. over SSH) into ESC ^S.
             match key.code {
                 // Terminals send NUL for Ctrl+Space (kitty: CSI 32;5u).
                 KeyCode::Char(' ') => "ctrl+space".into(),
+                KeyCode::PageUp => "ctrl+pageup".into(),
+                KeyCode::PageDown => "ctrl+pagedown".into(),
                 KeyCode::Char(ch) => format!("ctrl+{}", ch.to_ascii_lowercase()),
                 _ => return None,
             }
@@ -2762,6 +3418,11 @@ impl Workspace {
                 format!("alt+{}", ch.to_ascii_lowercase())
             } else {
                 return None;
+            }
+        } else if key.modifiers == KeyModifiers::SHIFT {
+            match key.code {
+                KeyCode::F(number) => format!("shift+f{number}"),
+                _ => return None,
             }
         } else if key.modifiers.is_empty() {
             if let KeyCode::F(number) = key.code {
@@ -2772,10 +3433,6 @@ impl Workspace {
         } else {
             return None;
         };
-        // Alt+<digit> and Ctrl+Alt+<digit> are the same panel keys: every
-        // terminal can send Alt+<digit> (ESC <digit>), while Ctrl+Alt+<digit>
-        // needs the kitty keyboard protocol. A ctrl+alt+N binding answers to
-        // Alt+N as well.
         let legacy = binding
             .strip_prefix("alt+")
             .filter(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_digit())
@@ -2784,8 +3441,7 @@ impl Workspace {
         let mut candidates = candidates.iter().flatten().copied();
         for binding in candidates.clone() {
             if let Some((id, _)) = self
-                .config
-                .keys
+                .merged_keys
                 .iter()
                 .find(|(_, chord)| chord.to_lowercase() == binding)
             {
@@ -2797,10 +3453,13 @@ impl Workspace {
                 "ctrl+alt+1" => "focus_explorer",
                 "ctrl+alt+2" => "focus_assistant",
                 "ctrl+alt+3" => "focus_terminal",
-                // Ctrl+]: moves focus on, out of the shell panel too, in a terminal that has no Alt and no F-keys
-                // (the FreeBSD console). A legacy terminal sends it as 0x1d, which the key parser reports as Ctrl+5.
                 "ctrl+]" | "ctrl+5" => "focus",
                 "ctrl+p" => "find",
+                "ctrl+f" => "find_in_file",
+                "ctrl+h" => "replace_in_file",
+                "ctrl+shift+f" => "search",
+                "ctrl+pageup" | "shift+f10" => "prev_document",
+                "ctrl+pagedown" | "f10" => "next_document",
                 "ctrl+space" => "suggest",
                 "alt+\\" => "ai_suggest",
                 "ctrl+k" => "palette",
@@ -2811,31 +3470,32 @@ impl Workspace {
                 "f2" => "explorer",
                 "f3" => "problems",
                 "f4" => "panel",
+                "shift+f4" => "prev_panel",
                 "f5" => "build",
                 "f6" => "focus",
+                "shift+f6" => "rename_symbol",
                 "f7" => "check",
                 "f8" => "cancel",
                 "f9" => "target",
-                "f10" => "next_document",
+                "f12" => "goto_definition",
+                "shift+f12" => "references",
                 _ => return None,
             })
         })?;
-        if self.config.keys.contains_key(default) {
+        if self.merged_keys.contains_key(default) {
             None
         } else {
             Some(default.into())
         }
     }
-    /// Mouse (only while `:mouse` is on): a left click focuses the panel under
-    /// it, places the editor cursor or selects an explorer row (a second click
-    /// on the selected row opens/expands it); the wheel scrolls the editor,
-    /// explorer, AI chat, output panels and terminal history by 3 lines.
-    fn mouse_event(&mut self, mouse: MouseEvent) -> Result<(), FrontendError> {
+    /// Mouse (only while `:mouse` is on): handles tabs, panel tabs, completion popup,
+    /// explorer click/open, editor click/drag-select/wheel (preserving column),
+    /// BinaryView wheel/click, AI drag-copy, Problems click/double-click/wheel, and
+    /// clamped scrolling across Help/Settings/Tools/log panels.
+    fn mouse_event(&mut self, mouse: MouseEvent) -> Result<bool, FrontendError> {
         let (x, y) = (mouse.column, mouse.row);
-        let hits = self.hits;
+        let hits = self.hits.clone();
         let inside = |area: Option<Area>| area.filter(|a| a.contains(x, y));
-        // A drag that started in the AI panel keeps selecting its text, even
-        // when the pointer leaves the panel; the release copies it.
         if self.assistant.selecting() {
             if let Some(area) = hits.assistant {
                 let (width, height) = (usize::from(area.width), usize::from(area.height));
@@ -2847,7 +3507,7 @@ impl Workspace {
                             width,
                             height,
                         );
-                        return Ok(());
+                        return Ok(true);
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
                         if let Some(text) = self.assistant.mouse_up(width) {
@@ -2855,20 +3515,110 @@ impl Workspace {
                                 format!("Copied {} chars from AI panel", text.chars().count());
                             self.clipboard = Some(text);
                         }
-                        return Ok(());
+                        return Ok(true);
                     }
                     _ => {}
                 }
             }
         }
+        if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
+            self.editor_drag_anchor = None;
+            return Ok(false);
+        }
+        if matches!(mouse.kind, MouseEventKind::Drag(MouseButton::Left)) {
+            if let (Some(anchor), Some(area)) = (self.editor_drag_anchor, inside(hits.editor)) {
+                if !self.viewing_binary() {
+                    let doc = &mut self.documents[self.active];
+                    let state = doc.session.editor.state();
+                    let width = usize::from(area.width);
+                    let gutter = layout::gutter_width(state, width, 3, true);
+                    let column = usize::from(x - area.x).saturating_sub(gutter);
+                    let row = usize::from(y - area.y);
+                    let byte = doc.viewport.byte_at_cell(state, row, column)?;
+                    if doc.session.editor.input().mode() != Mode::Visual && byte != anchor {
+                        let _ = doc.session.editor.set_cursor(anchor);
+                        let _ = doc
+                            .session
+                            .editor
+                            .feed(embedide_editor::vim::Key::Char('v'));
+                    }
+                    doc.session.editor.set_cursor(byte)?;
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         let wheel = match mouse.kind {
             MouseEventKind::ScrollUp => -3isize,
             MouseEventKind::ScrollDown => 3,
             MouseEventKind::Down(MouseButton::Left) => 0,
-            _ => return Ok(()),
+            _ => return Ok(false),
         };
+        // Completion popup intercepts clicks/wheel before the editor beneath it.
+        if let Some((area, item_rows, first_index)) = hits.popup {
+            if area.contains(x, y) {
+                if let Some(popup) = self.popup.as_mut() {
+                    if wheel < 0 {
+                        popup.previous();
+                    } else if wheel > 0 {
+                        popup.next();
+                    } else {
+                        let rel = usize::from(y - area.y);
+                        let idx = first_index.saturating_add(rel);
+                        if rel < item_rows && idx < popup.shown.len() {
+                            popup.selected = Some(idx);
+                            return self.accept_completion().map(|()| true);
+                        }
+                    }
+                }
+                return Ok(true);
+            } else if wheel == 0 {
+                self.dismiss_popup();
+            }
+        }
+        // Top tab strip (row 1).
+        if wheel == 0 {
+            for (area, hit) in &hits.tabs {
+                if area.contains(x, y) {
+                    match *hit {
+                        TabHit::Doc(i) if i < self.documents.len() => {
+                            self.dismiss_popup();
+                            self.active = i;
+                            self.binary_active = false;
+                            self.focus = Focus::Editor;
+                        }
+                        TabHit::CloseDoc(i) if i < self.documents.len() => {
+                            self.active = i;
+                            self.binary_active = false;
+                            self.command("close")?;
+                        }
+                        TabHit::Binary if self.binary.is_some() => {
+                            self.dismiss_popup();
+                            self.binary_active = true;
+                            self.focus = Focus::Editor;
+                        }
+                        _ => {}
+                    }
+                    return Ok(true);
+                }
+            }
+            // Bottom panel tab strip.
+            for (area, panel) in &hits.panel_tabs {
+                if area.contains(x, y) {
+                    self.panel = *panel;
+                    self.panel_visible = true;
+                    self.panel_scroll = 0;
+                    if *panel == Panel::Terminal {
+                        self.ensure_terminal()?;
+                        self.focus = Focus::Terminal;
+                    } else {
+                        self.focus = Focus::Panel;
+                    }
+                    return Ok(true);
+                }
+            }
+        }
         if let Some(area) = inside(hits.tree) {
-            // The first row is the EXPLORER header.
             let index = self.tree_top + usize::from(y - area.y).saturating_sub(1);
             if wheel != 0 {
                 self.selected = self
@@ -2886,21 +3636,56 @@ impl Workspace {
                 self.focus = Focus::Explorer;
             }
         } else if let Some(area) = inside(hits.editor) {
-            let doc = &mut self.documents[self.active];
-            let state = doc.session.editor.state();
-            if wheel != 0 {
-                let line = state.position()?.line.saturating_add_signed(wheel);
-                self.goto_line(line + 1)?;
+            self.hover_card = None;
+            if self.viewing_binary() {
+                if let Some(view) = &mut self.binary {
+                    if wheel != 0 {
+                        view.scroll_wheel(wheel);
+                    } else {
+                        view.click_row(usize::from(y - area.y));
+                        self.focus = Focus::Editor;
+                    }
+                }
             } else {
-                let digits = state.line_count().to_string().len();
-                let width = usize::from(area.width);
-                let gutter = if width > digits + 3 { digits + 2 } else { 0 };
-                let column = usize::from(x - area.x).saturating_sub(gutter);
-                let byte = doc
-                    .viewport
-                    .byte_at_cell(state, usize::from(y - area.y), column)?;
-                doc.session.editor.set_cursor(byte)?;
-                self.focus = Focus::Editor;
+                let doc = &mut self.documents[self.active];
+                let state = doc.session.editor.state();
+                if wheel != 0 {
+                    let count = state.line_count().max(1);
+                    let visible = usize::from(area.height).max(1);
+                    let max_top = count.saturating_sub(visible);
+                    let next_top = doc.viewport.top.saturating_add_signed(wheel).min(max_top);
+                    doc.viewport.top = next_top;
+                    let pos = state.position()?;
+                    let col = pos.scalar_column;
+                    let target_line = if pos.line < next_top {
+                        Some(next_top)
+                    } else if pos.line >= next_top.saturating_add(visible) {
+                        Some(next_top.saturating_add(visible.saturating_sub(1)))
+                    } else {
+                        None
+                    };
+                    if let Some(line) = target_line {
+                        if let Some(lr) = state.line_range(line) {
+                            let txt = state.buffer().slice(lr.clone())?;
+                            let trimmed = txt.trim_end_matches(['\n', '\r']);
+                            let off = trimmed
+                                .char_indices()
+                                .nth(col)
+                                .map_or(lr.start + trimmed.len(), |(i, _)| lr.start + i);
+                            doc.session.editor.set_cursor(off)?;
+                        }
+                    }
+                } else {
+                    let width = usize::from(area.width);
+                    let gutter = layout::gutter_width(state, width, 3, true);
+                    let column = usize::from(x - area.x).saturating_sub(gutter);
+                    let byte = doc
+                        .viewport
+                        .byte_at_cell(state, usize::from(y - area.y), column)?;
+                    doc.session.editor.set_cursor(byte)?;
+                    self.editor_drag_anchor = Some(byte);
+                    self.focus = Focus::Editor;
+                }
             }
         } else if let Some(area) = inside(hits.assistant) {
             if wheel != 0 {
@@ -2915,7 +3700,7 @@ impl Workspace {
                     usize::from(area.height),
                 );
             }
-        } else if let Some(_area) = inside(hits.bottom) {
+        } else if let Some(area) = inside(hits.bottom) {
             if self.panel == Panel::Terminal {
                 match &mut self.terminal {
                     Some(t) if wheel != 0 => {
@@ -2929,13 +3714,56 @@ impl Workspace {
                     }
                     _ => {}
                 }
+            } else if self.panel == Panel::Problems {
+                let count = self.all_problems().len();
+                let visible = usize::from(area.height).saturating_sub(1).max(1);
+                let start = self
+                    .problem
+                    .saturating_sub(visible.saturating_sub(1))
+                    .min(count.saturating_sub(visible));
+                if wheel != 0 {
+                    self.problem = self
+                        .problem
+                        .saturating_add_signed(wheel)
+                        .min(count.saturating_sub(1));
+                } else if y > area.y && count > 0 {
+                    let row = start + usize::from(y - area.y - 1);
+                    if row < count {
+                        let double = self.last_problem_click.is_some_and(|(prev, at)| {
+                            prev == row && at.elapsed() < Duration::from_millis(450)
+                        });
+                        self.problem = row;
+                        self.focus = Focus::Panel;
+                        self.last_problem_click = Some((row, Instant::now()));
+                        if double {
+                            self.jump_problem()?;
+                        }
+                    } else {
+                        self.focus = Focus::Panel;
+                    }
+                } else {
+                    self.focus = Focus::Panel;
+                }
             } else if wheel != 0 {
-                self.panel_scroll = self.panel_scroll.saturating_add_signed(-wheel);
+                let lines_len = self.panel_lines().len();
+                let visible = usize::from(area.height).saturating_sub(1).max(1);
+                let max_scroll = lines_len.saturating_sub(visible);
+                let delta = if matches!(self.panel, Panel::Help | Panel::Settings | Panel::Tools) {
+                    wheel
+                } else {
+                    -wheel
+                };
+                self.panel_scroll = self
+                    .panel_scroll
+                    .saturating_add_signed(delta)
+                    .min(max_scroll);
             } else {
                 self.focus = Focus::Panel;
             }
+        } else {
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
     /// `/provider codex-cli` typed in the editor is a Vim search, not an AI
     /// command: say where AI commands go instead of only "not found".
@@ -2973,14 +3801,27 @@ impl Workspace {
             self.notification = format!("AI panel: {key}; then type /{pattern} and Enter");
         }
     }
+    fn dismiss_popup(&mut self) {
+        if let Some(popup) = self.popup.take() {
+            if let Some(key) = popup.server {
+                if let Some(LspSlot::Running(client)) = self.lsp.get_mut(&key) {
+                    client.cancel_latest();
+                }
+            }
+        }
+    }
     /// Keys a visible completion popup takes: Down/Ctrl+N and Up/Ctrl+P
-    /// select, Tab/Enter accept the selected item. Esc closes the popup and,
-    /// as in Vim, still leaves Insert mode (so `Esc :w` always saves).
-    /// Every other key (and Tab/Enter with nothing selected) goes on.
+    /// select, Tab/Enter accept the selected item, Ctrl+E closes the popup
+    /// while staying in Insert mode. Esc closes the popup and, as in Vim,
+    /// still leaves Insert mode (so `Esc :w` always saves).
     fn popup_key(&mut self, key: KeyEvent) -> Option<Result<(), FrontendError>> {
         if key.code == KeyCode::Esc {
-            self.popup = None;
+            self.dismiss_popup();
             return None;
+        }
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('e' | 'E')) {
+            self.dismiss_popup();
+            return Some(Ok(()));
         }
         let popup = self.popup.as_mut().filter(|p| !p.is_empty())?;
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
@@ -2999,12 +3840,17 @@ impl Workspace {
         }
         Some(Ok(()))
     }
-    /// Replace the typed word (or the range the language server named)
-    /// with the selected candidate; part of the current Insert undo step.
+    /// Replace the typed word (or overlap / LSP range) with the selected candidate;
+    /// expands snippet placeholders and positions the cursor at `$0`/`$1`.
     fn accept_completion(&mut self) -> Result<(), FrontendError> {
         let Some(popup) = self.popup.take() else {
             return Ok(());
         };
+        if let Some(key) = &popup.server {
+            if let Some(LspSlot::Running(client)) = self.lsp.get_mut(key) {
+                client.cancel_latest();
+            }
+        }
         let Some(candidate) = popup.chosen().cloned() else {
             return Ok(());
         };
@@ -3014,13 +3860,31 @@ impl Workspace {
         let line = state
             .line_range(state.position()?.line)
             .unwrap_or(cursor..cursor);
-        let range = candidate
+        let range = if let Some(r) = candidate
             .range
+            .as_ref()
             .filter(|r| line.start <= r.start && r.start <= cursor && r.end <= line.end)
-            .map_or(popup.start.min(cursor)..cursor, |r| {
-                r.start..r.end.max(cursor)
-            });
-        editor.replace(range, &candidate.insert)?;
+        {
+            r.start..r.end.max(cursor)
+        } else {
+            let before = state.buffer().slice(line.start..cursor).unwrap_or_default();
+            let word_start_rel = popup.start.saturating_sub(line.start).min(before.len());
+            let repl_rel =
+                completion::replacement_start(&before, before.len(), word_start_rel, &candidate);
+            (line.start + repl_rel).min(cursor)..cursor
+        };
+        let (text, cursor_offset) = if candidate.is_snippet {
+            completion::expand_snippet(&candidate.insert)
+        } else {
+            let len = candidate.insert.len();
+            (candidate.insert.clone(), len)
+        };
+        let start = range.start;
+        if candidate.is_snippet {
+            editor.replace_keep_group(range, &text, start + cursor_offset)?;
+        } else {
+            editor.replace(range, &text)?;
+        }
         self.after_editor_input();
         Ok(())
     }
@@ -3042,13 +3906,20 @@ impl Workspace {
                     self.suggest(false, None)?;
                 }
             }
-            KeyCode::Char(ch) if typed && auto && self.is_trigger(ch) => {
+            KeyCode::Char(ch) if typed && auto && matches!(ch, '(' | ',') => {
                 self.popup = None;
+                self.request_signature_help();
+            }
+            KeyCode::Char(ch) if typed && auto && self.is_trigger(ch) => {
+                self.dismiss_popup();
                 self.suggest(false, Some(ch))?;
             }
             KeyCode::Backspace if self.popup.is_some() => self.suggest(false, None)?,
             KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End | KeyCode::Char(_) => {
-                self.popup = None
+                self.dismiss_popup();
+                if matches!(key.code, KeyCode::Char(')')) {
+                    self.signature_hint = None;
+                }
             }
             _ => self.validate_popup(),
         }
@@ -3086,7 +3957,7 @@ impl Workspace {
             && completion::word_before_cursor(doc.editor().state())
                 .is_ok_and(|w| w.start == popup.start);
         if !valid {
-            self.popup = None;
+            self.dismiss_popup();
         }
     }
     /// Open or update completion at the cursor. `manual` (Ctrl+Space) also
@@ -3178,6 +4049,23 @@ impl Workspace {
         if let Some(p) = &active_path {
             scanned_paths.insert(p.clone());
         }
+        // 0. Indexed project symbols (fast lexical index across the workspace).
+        for (rel, sym) in self.project_index.find_symbols("", 300) {
+            let short_file = Path::new(&rel)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&rel);
+            extra.push(Candidate {
+                detail: format!("{short_file}:{}", sym.line),
+                sort: "0".into(),
+                ..Candidate::simple(
+                    &sym.name,
+                    &sym.kind,
+                    "",
+                    completion::CandidateSource::Project,
+                )
+            });
+        }
         // 1. Other open buffers in the workspace.
         for (idx, other) in self.documents.iter().enumerate() {
             if idx == doc {
@@ -3200,13 +4088,13 @@ impl Workspace {
             if let Ok(text) = buf.slice(0..end) {
                 for w in completion::words_in_text(&text, 400) {
                     extra.push(Candidate {
-                        label: w.clone(),
-                        insert: w.clone(),
-                        kind: "workspace".into(),
-                        detail: label_file.into(),
-                        filter: w,
                         sort: "1".into(),
-                        range: None,
+                        ..Candidate::simple(
+                            &w,
+                            "workspace",
+                            label_file,
+                            completion::CandidateSource::Project,
+                        )
                     });
                 }
             }
@@ -3257,13 +4145,13 @@ impl Workspace {
                     .to_string();
                 for w in completion::words_in_text(&text, 250) {
                     extra.push(Candidate {
-                        label: w.clone(),
-                        insert: w.clone(),
-                        kind: "workspace".into(),
-                        detail: detail.clone(),
-                        filter: w,
                         sort: "1".into(),
-                        range: None,
+                        ..Candidate::simple(
+                            &w,
+                            "workspace",
+                            &detail,
+                            completion::CandidateSource::Project,
+                        )
                     });
                 }
             }
@@ -3282,6 +4170,237 @@ impl Workspace {
         popup.server.as_ref().is_some_and(|key| {
             matches!(self.lsp.get(key), Some(LspSlot::Running(c)) if !c.is_ready() && !c.is_stopped())
         })
+    }
+    /// Ensure the active file's LSP server is started non-blockingly so diagnostics,
+    /// definition, hover, references, and rename are ready without waiting for completion.
+    fn ensure_lsp_for_active(&mut self, notify_missing: bool) -> Option<String> {
+        if !self.config.completion.lsp {
+            return None;
+        }
+        let state = self.documents[self.active].session.editor.state();
+        let (Some(path), Some(language)) = (state.path(), lsp_language(state.path())) else {
+            return None;
+        };
+        let server = lsp::server_for(language, &self.config.completion)?;
+        let key = server_key(&server);
+        if !self.lsp.contains_key(&key) {
+            match lsp::Client::start(language, &server, &self.root) {
+                Ok(client) => {
+                    self.notification = format!(
+                        "Starting {} for {language}; local completion/diagnostics until ready",
+                        client.name()
+                    );
+                    self.lsp
+                        .insert(key.clone(), LspSlot::Running(Box::new(client)));
+                }
+                Err(e) => {
+                    if notify_missing {
+                        self.notification = format!("{e}; using local fallback");
+                    }
+                    self.lsp.insert(key.clone(), LspSlot::Failed);
+                    return None;
+                }
+            }
+        }
+        if let Some(LspSlot::Running(client)) = self.lsp.get_mut(&key) {
+            let _ = client.sync_document(path, language, state);
+            return Some(key);
+        }
+        None
+    }
+    fn request_signature_help(&mut self) {
+        let Some(key) = self.ensure_lsp_for_active(false) else {
+            return;
+        };
+        let state = self.documents[self.active].session.editor.state();
+        let (Some(path), Some(language)) = (state.path(), lsp_language(state.path())) else {
+            return;
+        };
+        if let Some(LspSlot::Running(client)) = self.lsp.get_mut(&key) {
+            if let Some(id) = client.signature_help(path, language, state) {
+                self.lsp_nav_requests.insert(id, LspNavKind::SignatureHelp);
+            }
+        }
+    }
+    fn request_lsp_nav(&mut self, kind: LspNavKind) {
+        let state = self.documents[self.active].session.editor.state();
+        let cursor_word = word_under_cursor(state).unwrap_or_default();
+        if let Some(key) = self.ensure_lsp_for_active(false) {
+            let state = self.documents[self.active].session.editor.state();
+            if let (Some(path), Some(language)) = (
+                state.path().map(Path::to_path_buf),
+                lsp_language(state.path()),
+            ) {
+                let cursor = state.cursor();
+                if let Some(LspSlot::Running(client)) = self.lsp.get_mut(&key) {
+                    if client.is_ready() {
+                        let req = match kind {
+                            LspNavKind::Definition => {
+                                self.jump_stack.push((path.clone(), cursor));
+                                client.definition(&path, language, state)
+                            }
+                            LspNavKind::Hover => client.hover(&path, language, state),
+                            LspNavKind::References => {
+                                client.references(&path, language, state, true)
+                            }
+                            _ => None,
+                        };
+                        if let Some(id) = req {
+                            self.lsp_nav_requests.insert(id, kind);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        // Offline / no-LSP fallback using the incremental ProjectIndex.
+        if cursor_word.is_empty() {
+            self.notification = "No symbol under cursor".into();
+            return;
+        }
+        let _ = self.project_index.update(&self.root);
+        let hits = self.project_index.find_symbols(&cursor_word, 20);
+        let exact: Vec<_> = hits
+            .into_iter()
+            .filter(|(_, s)| s.name == cursor_word)
+            .collect();
+        match kind {
+            LspNavKind::Definition => {
+                if let Some((rel, sym)) = exact.first() {
+                    if let Some(cur) = self.editor().state().path().map(Path::to_path_buf) {
+                        self.jump_stack.push((cur, self.editor().state().cursor()));
+                    }
+                    let target = self.root.join(rel);
+                    if self.open_file(&target).is_ok() {
+                        let _ = self.goto_line(sym.line);
+                        self.notification =
+                            format!("{} → {rel}:{} (project index)", sym.name, sym.line);
+                    }
+                } else {
+                    self.notification =
+                        format!("Definition for {cursor_word:?} not found (no LSP)");
+                }
+            }
+            LspNavKind::Hover => {
+                if let Some((rel, sym)) = exact.first() {
+                    let pos = self.documents[self.active]
+                        .frame()
+                        .ok()
+                        .and_then(|f| f.cursor)
+                        .unwrap_or((0, 0));
+                    self.hover_card = Some(HoverCard {
+                        text: format!(
+                            "{} {} ({rel}:{}, project index)",
+                            sym.kind, sym.name, sym.line
+                        ),
+                        anchor: pos,
+                        doc: self.active,
+                        cursor: self.editor().state().cursor(),
+                    });
+                } else {
+                    self.notification = format!("No hover info for {cursor_word:?}");
+                }
+            }
+            LspNavKind::References => {
+                let mut results = Vec::new();
+                for (rel, sym) in exact {
+                    results.push(Diagnostic {
+                        severity: "match".into(),
+                        message: format!("{} {}", sym.kind, sym.name),
+                        file: Some(self.root.join(rel)),
+                        line: sym.line,
+                        column: 1,
+                        code: None,
+                        source: "index".into(),
+                    });
+                }
+                if results.is_empty() {
+                    self.notification = format!("No indexed references for {cursor_word:?}");
+                } else {
+                    self.search_results = results;
+                    self.problem = 0;
+                    self.show_panel(Panel::Problems);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn request_lsp_rename(&mut self, new_name: &str) {
+        let Some(key) = self.ensure_lsp_for_active(true) else {
+            self.notification = "Rename requires an active language server".into();
+            return;
+        };
+        let state = self.documents[self.active].session.editor.state();
+        let (Some(path), Some(language)) = (state.path(), lsp_language(state.path())) else {
+            return;
+        };
+        if let Some(LspSlot::Running(client)) = self.lsp.get_mut(&key) {
+            if let Some(id) = client.rename(path, language, state, new_name) {
+                self.lsp_nav_requests.insert(id, LspNavKind::Rename);
+                self.notification = format!("Renaming symbol to {new_name}...");
+            } else {
+                self.notification = "Language server is not ready yet".into();
+            }
+        }
+    }
+    fn apply_workspace_edit(&mut self, edit: lsp::WorkspaceEdit) -> Result<usize, FrontendError> {
+        let mut applied_edits = 0usize;
+        for (raw_path, mut edits) in edit.changes {
+            let path = raw_path.canonicalize().unwrap_or(raw_path);
+            if !path.starts_with(&self.root) {
+                return Err(service_error(format!(
+                    "Refused rename outside workspace: {}",
+                    path.display()
+                )));
+            }
+            // Sort bottom-to-top so earlier byte offsets stay valid while applying.
+            edits.sort_by_key(|a| std::cmp::Reverse(a.range.0));
+            if let Some(idx) = self
+                .documents
+                .iter()
+                .position(|d| d.editor().state().path() == Some(path.as_path()))
+            {
+                let utf8 = self
+                    .lsp
+                    .values()
+                    .any(|s| matches!(s, LspSlot::Running(c) if c.utf8()));
+                let editor = &mut self.documents[idx].session.editor;
+                editor.begin_group();
+                for te in &edits {
+                    let st = editor.state();
+                    if let (Some(start), Some(end)) = (
+                        lsp::offset(st, te.range.0 .0, te.range.0 .1, utf8),
+                        lsp::offset(st, te.range.1 .0, te.range.1 .1, utf8),
+                    ) {
+                        let lo = start.min(end);
+                        let hi = start.max(end);
+                        let _ = editor.replace(lo..hi, &te.new_text);
+                        applied_edits += 1;
+                    }
+                }
+                editor.finish_group();
+            } else {
+                let mut ed = crate::open(&path)?;
+                let utf8 = self
+                    .lsp
+                    .values()
+                    .any(|s| matches!(s, LspSlot::Running(c) if c.utf8()));
+                for te in &edits {
+                    let st = ed.state();
+                    if let (Some(start), Some(end)) = (
+                        lsp::offset(st, te.range.0 .0, te.range.0 .1, utf8),
+                        lsp::offset(st, te.range.1 .0, te.range.1 .1, utf8),
+                    ) {
+                        let lo = start.min(end);
+                        let hi = start.max(end);
+                        let _ = ed.replace(lo..hi, &te.new_text);
+                        applied_edits += 1;
+                    }
+                }
+                ed.save()?;
+            }
+        }
+        Ok(applied_edits)
     }
     /// Ask the document's language server (starting it on first use).
     fn request_completion(&mut self, trigger: Option<char>) {
@@ -3303,7 +4422,8 @@ impl Workspace {
                         "Starting {} for {language} completion; words from this file until it is ready",
                         client.name()
                     );
-                    self.lsp.insert(key.clone(), LspSlot::Running(client));
+                    self.lsp
+                        .insert(key.clone(), LspSlot::Running(Box::new(client)));
                 }
                 Err(e) => {
                     self.notification = format!("{e}; completion uses words from this file");
@@ -3313,6 +4433,7 @@ impl Workspace {
             }
         }
         popup.server = Some(key.clone());
+        popup.doc_rev = state.buffer().revision();
         if let Some(LspSlot::Running(client)) = self.lsp.get_mut(&key) {
             popup.request = client.complete(path, language, state, trigger);
         }
@@ -3354,6 +4475,13 @@ impl Workspace {
                         self.notification = format!("{name} ready");
                         changed = true;
                     }
+                    // Immediately sync the active document so live diagnostics arrive before completion.
+                    let state = self.documents[self.active].session.editor.state();
+                    if let (Some(path), Some(lang)) = (state.path(), lsp_language(state.path())) {
+                        if let Some(LspSlot::Running(client)) = self.lsp.get_mut(&key) {
+                            let _ = client.sync_document(path, lang, state);
+                        }
+                    }
                     if ours && self.popup.as_ref().is_some_and(|p| p.request.is_none()) {
                         self.request_completion(None);
                         changed = true;
@@ -3388,12 +4516,18 @@ impl Workspace {
                     let Some(popup) = self.popup.as_mut() else {
                         continue;
                     };
-                    if !ours || popup.request != Some(request) {
-                        continue; // superseded or for a closed popup
+                    let doc_rev = self.documents[popup.doc]
+                        .session
+                        .editor
+                        .state()
+                        .buffer()
+                        .revision();
+                    if !ours || popup.request != Some(request) || popup.doc_rev != doc_rev {
+                        continue; // superseded, stale revision, or for a closed popup
                     }
                     popup.request = None;
                     let state = self.documents[popup.doc].session.editor.state();
-                    let candidates: Vec<Candidate> = items
+                    let mut candidates: Vec<Candidate> = items
                         .into_iter()
                         .map(|item| Candidate {
                             range: item.range.and_then(|((sl, sc), (el, ec))| {
@@ -3403,20 +4537,147 @@ impl Workspace {
                                 )
                             }),
                             label: item.label,
-                            insert: item.insert,
+                            insert: if item.is_snippet {
+                                item.raw_insert
+                            } else {
+                                item.insert
+                            },
                             kind: item.kind,
+                            signature: (!item.detail.is_empty()).then(|| item.detail.clone()),
                             detail: item.detail,
+                            documentation: (!item.documentation.is_empty())
+                                .then_some(item.documentation),
                             filter: item.filter,
                             sort: item.sort,
+                            source: completion::CandidateSource::Lsp,
+                            is_snippet: item.is_snippet,
+                            preselect: item.preselect,
                         })
                         .collect();
                     if !candidates.is_empty() {
+                        // Keep language snippets accessible alongside LSP results.
+                        let lang = embedide_editor::syntax::Language::detect(state.path(), "");
+                        let snippets: Vec<Candidate> = completion::language_candidates(lang)
+                            .into_iter()
+                            .filter(|c| c.is_snippet)
+                            .collect();
+                        candidates = completion::merge_candidates(candidates, snippets);
                         popup.replace(candidates, &name, true);
                         popup.incomplete = incomplete;
                     }
                     if popup.is_empty() {
                         self.popup = None;
                     }
+                    changed = true;
+                }
+                lsp::Event::Definition { request, locations } => {
+                    self.lsp_nav_requests.remove(&request);
+                    if let Some(first) = locations.first() {
+                        if locations.len() == 1 {
+                            if self.open_file(&first.path).is_ok() {
+                                let state = self.editor().state();
+                                if let Some(off) =
+                                    lsp::offset(state, first.range.0 .0, first.range.0 .1, utf8)
+                                {
+                                    let _ =
+                                        self.documents[self.active].session.editor.set_cursor(off);
+                                }
+                                self.notification = format!(
+                                    "Definition: {}:{}",
+                                    first.path.display(),
+                                    first.range.0 .0 + 1
+                                );
+                            }
+                        } else {
+                            self.search_results = locations
+                                .into_iter()
+                                .map(|loc| Diagnostic {
+                                    severity: "match".into(),
+                                    message: format!("definition ({name})"),
+                                    file: Some(loc.path),
+                                    line: loc.range.0 .0 as usize + 1,
+                                    column: loc.range.0 .1 as usize + 1,
+                                    code: None,
+                                    source: name.clone(),
+                                })
+                                .collect();
+                            self.problem = 0;
+                            self.show_panel(Panel::Problems);
+                        }
+                    } else {
+                        self.notification = "No definition found".into();
+                    }
+                    changed = true;
+                }
+                lsp::Event::Hover { request, contents } => {
+                    self.lsp_nav_requests.remove(&request);
+                    if !contents.trim().is_empty() {
+                        let anchor = self.documents[self.active]
+                            .frame()
+                            .ok()
+                            .and_then(|f| f.cursor)
+                            .unwrap_or((0, 0));
+                        self.hover_card = Some(HoverCard {
+                            text: contents,
+                            anchor,
+                            doc: self.active,
+                            cursor: self.editor().state().cursor(),
+                        });
+                    } else {
+                        self.notification = "No hover information".into();
+                    }
+                    changed = true;
+                }
+                lsp::Event::References { request, locations } => {
+                    self.lsp_nav_requests.remove(&request);
+                    if locations.is_empty() {
+                        self.notification = "No references found".into();
+                    } else {
+                        self.search_results = locations
+                            .into_iter()
+                            .map(|loc| Diagnostic {
+                                severity: "match".into(),
+                                message: format!("reference ({name})"),
+                                file: Some(loc.path),
+                                line: loc.range.0 .0 as usize + 1,
+                                column: loc.range.0 .1 as usize + 1,
+                                code: None,
+                                source: name.clone(),
+                            })
+                            .collect();
+                        self.problem = 0;
+                        self.show_panel(Panel::Problems);
+                    }
+                    changed = true;
+                }
+                lsp::Event::Rename {
+                    request,
+                    edit,
+                    error,
+                } => {
+                    self.lsp_nav_requests.remove(&request);
+                    if let Some(err) = error {
+                        self.notification = format!("Error: rename rejected: {err}");
+                    } else if let Some(edit) = edit {
+                        match self.apply_workspace_edit(edit) {
+                            Ok(n) => self.notification = format!("Renamed ({n} edit(s))"),
+                            Err(e) => self.notification = format!("Error: {e}"),
+                        }
+                    } else {
+                        self.notification = "Rename produced no edits".into();
+                    }
+                    changed = true;
+                }
+                lsp::Event::SignatureHelp {
+                    request,
+                    signatures,
+                    active_signature,
+                } => {
+                    self.lsp_nav_requests.remove(&request);
+                    self.signature_hint = signatures
+                        .get(active_signature)
+                        .or_else(|| signatures.first())
+                        .map(|s| s.label.clone());
                     changed = true;
                 }
                 lsp::Event::Stopped(reason) => {
@@ -3441,32 +4702,46 @@ impl Workspace {
         format!("Alt+{digit}")
     }
     /// Route terminal input with dialogs before global keys, then focused content.
+    /// Returns false when an event was ignored (no redraw needed).
     pub fn handle(&mut self, event: Event) -> bool {
-        let result = self.handle_inner(event);
-        if let Err(error) = result {
-            self.notification = format!("Error: {error}");
+        match self.handle_inner(event) {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.notification = format!("Error: {error}");
+                true
+            }
         }
-        true
     }
-    fn handle_inner(&mut self, event: Event) -> Result<(), FrontendError> {
+    fn handle_inner(&mut self, event: Event) -> Result<bool, FrontendError> {
         match event {
-            Event::Resize(width, height) => self.size = (width, height),
+            Event::Resize(width, height) => {
+                self.size = (width, height);
+                if let Some(t) = &mut self.terminal {
+                    let panel_h = (usize::from(height.min(256)).saturating_sub(3) / 2)
+                        .clamp(6, 24)
+                        .saturating_sub(1)
+                        .max(1);
+                    let w = usize::from(width.min(1024)).saturating_sub(1).max(1);
+                    let _ = t.rows(w, panel_h);
+                }
+            }
             Event::Key(key) => {
                 if let Some(result) = self.panel_chord(key) {
-                    return result;
+                    return result.map(|()| true);
                 }
                 if key.kind == KeyEventKind::Release {
-                    return Ok(());
+                    return Ok(false);
                 }
+                self.hover_card = None;
                 // The shell panel gets the key as the terminal sent it; everything else sees Ctrl+H as Backspace.
                 let raw = key;
                 let key = normalize_key(key);
                 if self.dialog.is_some() {
-                    return self.handle_dialog(key);
+                    return self.handle_dialog(key).map(|()| true);
                 }
                 if self.focus == Focus::Editor && self.popup.is_some() {
                     if let Some(result) = self.popup_key(key) {
-                        return result;
+                        return result.map(|()| true);
                     }
                 }
                 let shortcut = self.shortcut(key);
@@ -3478,7 +4753,7 @@ impl Workspace {
                     // The shell owns the keyboard: Ctrl+C, Ctrl+D, Tab, Esc, F-keys.
                     if let Some(t) = &mut self.terminal {
                         if !t.alternate_screen() && scrollback_key(t, raw) {
-                            return Ok(());
+                            return Ok(true);
                         }
                     }
                     match &mut self.terminal {
@@ -3496,7 +4771,7 @@ impl Workspace {
                             }
                         }
                     }
-                    return Ok(());
+                    return Ok(true);
                 }
                 if let Some(id) = shortcut {
                     match id.as_str() {
@@ -3516,47 +4791,38 @@ impl Workspace {
                             self.notification = "Saved".into();
                         }
                         "focus" => {
-                            self.focus = match self.focus {
-                                Focus::Editor => {
-                                    self.explorer_visible = true;
-                                    Focus::Explorer
-                                }
-                                Focus::Explorer => {
-                                    self.panel_visible = true;
-                                    Focus::Panel
-                                }
-                                Focus::Panel | Focus::Terminal => {
-                                    if self.assistant_visible {
-                                        Focus::Assistant
-                                    } else {
-                                        Focus::Editor
-                                    }
-                                }
-                                Focus::Assistant => Focus::Editor,
+                            let mut ring = Vec::with_capacity(4);
+                            ring.push(Focus::Editor);
+                            if self.explorer_visible {
+                                ring.push(Focus::Explorer);
                             }
+                            if self.panel_visible {
+                                ring.push(if self.panel == Panel::Terminal {
+                                    Focus::Terminal
+                                } else {
+                                    Focus::Panel
+                                });
+                            }
+                            if self.assistant_visible {
+                                ring.push(Focus::Assistant);
+                            }
+                            let idx = ring.iter().position(|f| *f == self.focus).unwrap_or(0);
+                            self.focus = ring[(idx + 1) % ring.len()];
                         }
                         "panel" => {
                             self.panel = self.panel.next();
                             self.panel_visible = true;
-                            self.focus = Focus::Panel;
-                            self.panel_scroll = 0;
-                        }
-                        "next_document" => {
-                            if self.binary_active {
-                                self.binary_active = false;
-                                self.active = 0;
-                            } else if self.active + 1 == self.documents.len()
-                                && self.binary.is_some()
-                            {
-                                self.binary_active = true;
+                            if self.panel == Panel::Terminal {
+                                self.ensure_terminal()?;
+                                self.focus = Focus::Terminal;
                             } else {
-                                self.active = (self.active + 1) % self.documents.len();
+                                self.focus = Focus::Panel;
                             }
-                            self.focus = Focus::Editor;
+                            self.panel_scroll = 0;
                         }
                         _ => self.command(&id)?,
                     }
-                    return Ok(());
+                    return Ok(true);
                 }
                 match self.focus {
                     Focus::Terminal => {}
@@ -3599,7 +4865,7 @@ impl Workspace {
                     },
                     Focus::Editor if self.viewing_binary() => {
                         if let Some(result) = self.binary_key(key) {
-                            return result;
+                            return result.map(|()| true);
                         }
                     }
                     Focus::Editor => {
@@ -3622,7 +4888,7 @@ impl Workspace {
                                 self.editor().state().buffer().revision(),
                                 cursor + text.len(),
                             );
-                            return Ok(());
+                            return Ok(true);
                         }
                         if pending && key.code == KeyCode::Esc {
                             self.assistant.dismiss();
@@ -3660,6 +4926,10 @@ impl Workspace {
                                 IdeAction::HideExplorer => "hide_explorer",
                                 IdeAction::HideAssistant => "hide_assistant",
                                 IdeAction::HideTerminal => "hide_terminal",
+                                IdeAction::GotoDefinition => "goto_definition",
+                                IdeAction::References => "references",
+                                IdeAction::Hover => "hover",
+                                IdeAction::JumpBack => "jump_back",
                             })?;
                         }
                         if self.editor().state().is_closed() {
@@ -3709,6 +4979,10 @@ impl Workspace {
                         }
                         KeyCode::Char('r') => self.command("refresh")?,
                         KeyCode::Char('n') => self.command("new_file")?,
+                        KeyCode::Char('N') => self.command("new_directory")?,
+                        KeyCode::Char('R') => self.command("rename")?,
+                        KeyCode::Char('d') => self.command("delete")?,
+                        KeyCode::Char('.') => self.command("toggle_hidden")?,
                         // Only a plain Delete deletes: a mistimed Ctrl+Alt+<digit>+Delete
                         // hide chord must never open the delete prompt.
                         KeyCode::Delete if key.modifiers.is_empty() => self.command("delete")?,
@@ -3752,7 +5026,7 @@ impl Workspace {
                 return self.mouse_event(mouse)
             }
             Event::Paste(text) => {
-                self.popup = None;
+                self.dismiss_popup();
                 if let Some(Dialog::Input { text: input, .. }) = &mut self.dialog {
                     for ch in text.chars().filter(|c| !c.is_control()) {
                         if input.len() >= 4096 {
@@ -3760,6 +5034,17 @@ impl Workspace {
                         }
                         input.push(ch);
                     }
+                } else if let Some(Dialog::Palette {
+                    query, selected, ..
+                }) = &mut self.dialog
+                {
+                    for ch in text.chars().filter(|c| !c.is_control()) {
+                        if query.len() >= 256 {
+                            break;
+                        }
+                        query.push(ch);
+                    }
+                    *selected = 0;
                 } else if self.dialog.is_none() && self.focus == Focus::Assistant {
                     self.assistant.insert_text(&text);
                 } else if self.dialog.is_none() && self.focus == Focus::Editor {
@@ -3772,9 +5057,9 @@ impl Workspace {
                     }
                 }
             }
-            _ => {}
+            _ => return Ok(false),
         }
-        Ok(())
+        Ok(true)
     }
     /// Reload open buffers whose files an agent changed (or reverted). A
     /// buffer with unsaved edits is never replaced; the user is told instead.
@@ -3857,17 +5142,17 @@ impl Workspace {
             self.assistant.on_edit(&ctx);
         }
     }
-    fn consume_line(&mut self, line: &str, kind: Operation) {
+    fn consume_line(&mut self, line: &str, stream: usize, kind: Operation) {
         if kind == Operation::Search {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
-                if value["type"] == "match" && self.problems.len() < 1000 {
+                if value["type"] == "match" && self.search_results.len() < 1000 {
                     let data = &value["data"];
                     if let (Some(path), Some(row), Some(text)) = (
                         data["path"]["text"].as_str(),
                         data["line_number"].as_u64(),
                         data["lines"]["text"].as_str(),
                     ) {
-                        self.problems.push(Diagnostic {
+                        self.search_results.push(Diagnostic {
                             severity: "match".into(),
                             message: text.trim_end().chars().take(512).collect(),
                             file: Some(path.into()),
@@ -3887,7 +5172,8 @@ impl Workspace {
             }
             return;
         }
-        if let Some(diagnostic) = self.diag_parser.feed(line) {
+        let slot = stream.min(1);
+        if let Some(diagnostic) = self.diag_parsers[slot].feed(line) {
             if self.problems.len() < 1000 {
                 self.problems.push(diagnostic);
             }
@@ -4036,6 +5322,16 @@ impl Workspace {
         changed |= self.poll_lsp();
         changed |= self.poll_live_check();
         changed |= self.poll_auto_save();
+        if let Some(rx) = &self.search_rx {
+            if let Ok(hits) = rx.try_recv() {
+                let count = hits.len();
+                self.search_results = hits;
+                self.problem = 0;
+                self.search_rx = None;
+                self.notification = format!("Found {count} match(es)");
+                changed = true;
+            }
+        }
         if let Some(view) = &mut self.binary {
             changed |= view.tick();
         }
@@ -4065,11 +5361,12 @@ impl Workspace {
                         if !text.starts_with('{') || stderr {
                             log.chunk(&text);
                         }
-                        let partial = &mut running.partial[usize::from(stderr)];
+                        let stream = usize::from(stderr);
+                        let partial = &mut running.partial[stream];
                         partial.push_str(&text);
                         while let Some(end) = partial.find('\n') {
                             let line: String = partial.drain(..=end).collect();
-                            self.consume_line(line.trim_end(), running.kind);
+                            self.consume_line(line.trim_end(), stream, running.kind);
                         }
                         if partial.len() > 65536 {
                             partial.clear();
@@ -4078,9 +5375,9 @@ impl Workspace {
                         }
                     }
                     ProcessEvent::Finished(code, elapsed) => {
-                        for partial in &running.partial {
+                        for (stream, partial) in running.partial.iter().enumerate() {
                             if !partial.is_empty() {
-                                self.consume_line(partial, running.kind);
+                                self.consume_line(partial, stream, running.kind);
                             }
                         }
                         let omitted = running.task.dropped_bytes();
@@ -4197,11 +5494,48 @@ impl Workspace {
                         if !record.data["bkpt"].is_null() {
                             self.debug_breakpoints = record.data["bkpt"].to_string();
                         }
+                        if !record.data["wpt"].is_null() {
+                            self.debug_breakpoints = record.data["wpt"].to_string();
+                        }
                         if !record.data["stack"].is_null() {
                             self.debug_stack = record.data["stack"].to_string();
                         }
                         if !record.data["register-values"].is_null() {
                             self.debug_registers = record.data["register-values"].to_string();
+                        }
+                        if !record.data["variables"].is_null() {
+                            self.debug_variables = record.data["variables"].to_string();
+                        }
+                        if !record.data["threads"].is_null() {
+                            self.debug_threads = record.data["threads"].to_string();
+                        }
+                        if !record.data["memory"].is_null() {
+                            self.debug_memory = record.data["memory"].to_string();
+                            if let (Some(addr), Some((_, dev))) =
+                                (self.pending_svd_read.take(), &self.svd)
+                            {
+                                if let Some(val) =
+                                    embedide_core::debug::decode_mi_memory_le(&record)
+                                {
+                                    if let Some((m, fields)) = dev.decode_address(addr, val) {
+                                        let bits: Vec<String> = fields
+                                            .iter()
+                                            .map(|f| format!("{}=0x{:x}", f.name, f.value))
+                                            .collect();
+                                        self.debug_svd_view = format!(
+                                            "{}.{} @ 0x{:08x} = 0x{:08x} [{}]",
+                                            m.peripheral,
+                                            m.register,
+                                            addr,
+                                            val,
+                                            bits.join(", ")
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if !record.data["value"].is_null() {
+                            self.debug_watch_eval = record.data["value"].to_string();
                         }
                         if record.class == "error" {
                             self.notification = format!("GDB: {}", record.data["msg"]);
@@ -4309,8 +5643,13 @@ impl Workspace {
             Panel::Debug => {
                 let mut lines = vec![
                     format!("{} | location={:?}", self.debug_status, self.debug_location),
-                    format!("Breakpoint response: {}", self.debug_breakpoints),
+                    format!("Breakpoint/Watch response: {}", self.debug_breakpoints),
                     format!("Stack: {}", self.debug_stack),
+                    format!("Variables: {}", self.debug_variables),
+                    format!("Threads: {}", self.debug_threads),
+                    format!("Memory: {}", self.debug_memory),
+                    format!("Watch/Eval: {}", self.debug_watch_eval),
+                    format!("SVD: {}", self.debug_svd_view),
                     format!("Registers: {}", self.debug_registers),
                 ];
                 lines.extend(self.debug_log.lines.iter().cloned());
@@ -4378,7 +5717,7 @@ impl Workspace {
                 if t.scrolled() > 0 {
                     let history = t.history();
                     state.push_str(&format!(
-                        " | HISTORY {}/{history} lines up, Shift+End live",
+                        " | HISTORY {}/{history} Shift+End live",
                         t.scrolled()
                     ));
                 }
@@ -4387,43 +5726,144 @@ impl Workspace {
             }
             None => ("not started".into(), Vec::new(), None),
         };
-        let mut rows = vec![layout::label(
-            &format!(
-                "{}TERMINAL | {title} | {}",
-                if focused { "> " } else { "" },
-                if focused {
-                    format!("keys go to the shell; {key} back to editor")
-                } else {
-                    format!("{key} focus")
-                }
-            ),
-            width,
-            true,
-        )];
+        let header_y = usize::from(self.hits.bottom.map_or(0, |a| a.y));
+        let scrolled = self.terminal.as_ref().is_some_and(|t| t.scrolled() > 0);
+        let header = if scrolled {
+            let mut r = Row::default();
+            if focused {
+                r.push_surface(
+                    "▸ ",
+                    Surface::Raised,
+                    Some(Role::Accent.into()),
+                    true,
+                    false,
+                );
+            }
+            r.push_surface(" TERMINAL ", Surface::Brand, None, true, false);
+            r.push_surface(
+                &popup::fit(
+                    &format!(" · {title}"),
+                    width.saturating_sub(if focused { 12 } else { 10 }),
+                ),
+                Surface::Raised,
+                Some(Role::Warning.into()),
+                true,
+                false,
+            );
+            r
+        } else {
+            let mut h = self.draw_panel_tabs(
+                width,
+                header_y,
+                focused,
+                &format!(
+                    " · {title} · {}",
+                    if focused {
+                        format!("{key} editor")
+                    } else {
+                        format!("{key} focus")
+                    }
+                ),
+            );
+            if h.runs.is_empty() {
+                h = layout::label("TERMINAL", width, true);
+            }
+            h
+        };
+        let mut rows = vec![header];
         rows.append(&mut body);
         rows.resize_with(height, Row::default);
         (rows, cursor.filter(|_| focused).map(|(x, y)| (x, y + 1)))
     }
-    fn draw_panel(&self, width: usize, height: usize) -> Vec<Row> {
+    fn draw_panel_tabs(
+        &mut self,
+        width: usize,
+        screen_y: usize,
+        focused: bool,
+        suffix: &str,
+    ) -> Row {
+        self.hits.panel_tabs.clear();
+        let mut row = Row::default();
+        let mut x = 0usize;
+        if focused {
+            row.push_surface(
+                "▸ ",
+                Surface::Raised,
+                Some(Role::Accent.into()),
+                true,
+                false,
+            );
+            x += 2;
+        }
+        let prob_count = self.all_problems().len();
+        for p in Panel::ALL {
+            let label = if p == Panel::Problems && prob_count > 0 {
+                format!(" {}({prob_count}) ", p.short_name())
+            } else {
+                format!(" {} ", p.short_name())
+            };
+            let w = UnicodeWidthStr::width(label.as_str());
+            if x + w > width {
+                break;
+            }
+            let active = p == self.panel;
+            let (surf, style, bold) = if active {
+                (Surface::Brand, None, true)
+            } else {
+                (Surface::Raised, Some(Role::Muted.into()), false)
+            };
+            row.push_surface(&label, surf, style, bold, false);
+            if let Some(area) = Area::new(x, screen_y, w, 1) {
+                self.hits.panel_tabs.push((area, p));
+            }
+            x += w;
+        }
+        if !suffix.is_empty() && x < width {
+            let mut clipped = String::new();
+            let mut used = 0usize;
+            for ch in suffix.chars() {
+                if ch.is_control() {
+                    continue;
+                }
+                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if x + used + cw > width {
+                    break;
+                }
+                used += cw;
+                clipped.push(ch);
+            }
+            if !clipped.is_empty() {
+                row.push_surface(
+                    &clipped,
+                    Surface::Raised,
+                    Some(Role::Muted.into()),
+                    false,
+                    false,
+                );
+                x += used;
+            }
+        }
+        if x < width {
+            row.push_surface(&" ".repeat(width - x), Surface::Raised, None, false, false);
+        }
+        row
+    }
+    fn draw_panel(&mut self, width: usize, height: usize) -> Vec<Row> {
         if height == 0 {
             return Vec::new();
         }
-        let mut rows = vec![layout::label(
-            &format!(
-                "{}{} | F4/Tab switch | / filter | {}",
-                if self.focus == Focus::Panel { "> " } else { "" },
-                self.panel.name(),
-                self.output_filter
-            ),
-            width,
-            true,
-        )];
+        let header_y = usize::from(self.hits.bottom.map_or(0, |a| a.y));
+        let suffix = if !self.output_filter.is_empty() {
+            format!(" | /{}", self.output_filter)
+        } else {
+            " | F4/Tab · / filter".into()
+        };
+        let mut rows =
+            vec![self.draw_panel_tabs(width, header_y, self.focus == Focus::Panel, &suffix)];
         let mut lines = self.panel_lines();
         if !self.output_filter.is_empty() {
-            lines.retain(|line| {
-                line.to_lowercase()
-                    .contains(&self.output_filter.to_lowercase())
-            });
+            let f = self.output_filter.to_lowercase();
+            lines.retain(|line| line.to_lowercase().contains(&f));
         }
         let mut count = height.saturating_sub(1);
         if let Some(st) = &self.install_state {
@@ -4445,11 +5885,31 @@ impl Workspace {
                 .saturating_sub(self.panel_scroll)
         };
         let diagnostics = !matches!(self.panel, Panel::Help | Panel::Settings | Panel::Tools);
-        for line in lines.iter().skip(start).take(count) {
+        for (idx, line) in lines.iter().skip(start).take(count).enumerate() {
             let mut row = layout::label(line, width, false);
+            let is_selected_problem = self.panel == Panel::Problems && start + idx == self.problem;
             if let Some(role) = diagnostics.then(|| panel_role(line)).flatten() {
                 for run in row.runs.iter_mut().filter(|r| r.style.is_none()) {
                     run.style = Some(role.into());
+                }
+            }
+            if is_selected_problem {
+                for run in &mut row.runs {
+                    run.surface = Surface::Selection;
+                }
+                let used: usize = row
+                    .runs
+                    .iter()
+                    .map(|r| UnicodeWidthStr::width(r.text.as_str()))
+                    .sum();
+                if used < width {
+                    row.push_surface(
+                        &" ".repeat(width - used),
+                        Surface::Selection,
+                        None,
+                        false,
+                        false,
+                    );
                 }
             }
             rows.push(row);
@@ -4468,12 +5928,26 @@ impl Workspace {
             .and_then(|n| n.to_str())
             .unwrap_or(".");
         let header = if self.focus == Focus::Explorer {
-            format!("> EXPLORER · {root_name}/")
+            format!("▸ EXPLORER · {root_name}/")
         } else {
             format!("EXPLORER · {root_name}/")
         };
-        rows.push(layout::label(&header, width, true));
-        let count = height.saturating_sub(1);
+        let mut hrow = Row::default();
+        let h_clipped = popup::fit(&header, width);
+        hrow.push_surface(
+            &h_clipped,
+            Surface::Raised,
+            if self.focus == Focus::Explorer {
+                Some(Role::Accent.into())
+            } else {
+                Some(Role::Muted.into())
+            },
+            self.focus == Focus::Explorer,
+            false,
+        );
+        rows.push(hrow);
+        let footer_hint = self.focus == Focus::Explorer && height >= 4;
+        let count = height.saturating_sub(if footer_hint { 2 } else { 1 });
         if self.selected < self.tree_top {
             self.tree_top = self.selected;
         }
@@ -4582,10 +6056,253 @@ impl Workspace {
             }
             rows.push(r);
         }
-        rows.resize_with(height, Row::default);
+        rows.resize_with(if footer_hint { height - 1 } else { height }, Row::default);
+        if footer_hint {
+            let mut frow = Row::default();
+            frow.push_surface(
+                &popup::fit("n/N new R ren d del .", width),
+                Surface::Panel,
+                Some(Role::Muted.into()),
+                false,
+                false,
+            );
+            rows.push(frow);
+        }
         rows
     }
+    fn lsp_status_badge(&self) -> (Role, String) {
+        let state = self.editor().state();
+        let Some(language) = lsp_language(state.path()) else {
+            return (Role::Muted, "local".into());
+        };
+        let Some(server) = lsp::server_for(language, &self.config.completion) else {
+            return (Role::Muted, "local".into());
+        };
+        let key = server_key(&server);
+        match self.lsp.get(&key) {
+            Some(LspSlot::Running(client)) if client.is_ready() => {
+                (Role::Success, format!("LSP:{}", client.name()))
+            }
+            Some(LspSlot::Running(client)) => (Role::Warning, format!("LSP:{}…", client.name())),
+            Some(LspSlot::Failed) => (Role::Muted, "local".into()),
+            None => (Role::Muted, "local".into()),
+        }
+    }
+    fn draw_status_bar(&self, width: usize) -> Row {
+        let mut row = Row::default();
+        let mut used = 0usize;
+        let mut push_seg = |text: &str, surface: Surface, style: Option<Paint>, bold: bool| {
+            if used >= width || text.is_empty() {
+                return;
+            }
+            let mut out = String::new();
+            for ch in text.chars() {
+                if ch.is_control() {
+                    continue;
+                }
+                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if used + cw > width {
+                    break;
+                }
+                used += cw;
+                out.push(ch);
+            }
+            if !out.is_empty() {
+                row.push_surface(&out, surface, style, bold, false);
+            }
+        };
+        if self.viewing_binary() {
+            if let Some(view) = &self.binary {
+                push_seg(" BIN ", Surface::Brand, None, true);
+                push_seg(
+                    &format!(" {} | Ctrl+K commands", view.status()),
+                    Surface::Raised,
+                    None,
+                    false,
+                );
+                if used < width {
+                    row.push_surface(
+                        &" ".repeat(width - used),
+                        Surface::Raised,
+                        None,
+                        false,
+                        false,
+                    );
+                }
+                return row;
+            }
+        }
+        let state = self.editor().state();
+        let mode = self.editor().input().mode();
+        let (mode_label, mode_surface, mode_style) = match mode {
+            Mode::Normal => (" NORMAL ", Surface::Brand, None),
+            Mode::Insert => (" INSERT ", Surface::Raised, Some(Role::Success.into())),
+            Mode::Visual => (" VISUAL ", Surface::Raised, Some(Role::Warning.into())),
+            Mode::Command => (" COMMAND ", Surface::Raised, Some(Role::Ai.into())),
+        };
+        let mode_w = unicode_width::UnicodeWidthStr::width(mode_label);
+        let focus_text = if self.focus != Focus::Editor {
+            format!(" {} ", format!("{:?}", self.focus).to_uppercase())
+        } else {
+            String::new()
+        };
+        let file = state.path().map_or_else(
+            || "[untitled]".to_string(),
+            |p| {
+                p.strip_prefix(&self.root)
+                    .unwrap_or(p)
+                    .display()
+                    .to_string()
+            },
+        );
+        let file_seg = format!(" {file}{} ", if state.is_modified() { "[+]" } else { "" });
+        let lang = language_of(state.path());
+        let (lsp_role, lsp_label) = self.lsp_status_badge();
+        let indent = state.indent();
+        let indent_tag = if indent.tabs {
+            format!("tab{}", indent.width)
+        } else {
+            format!("{}sp", indent.width)
+        };
+        let eol_tag = if state.line_ending() == "\r\n" {
+            "CRLF"
+        } else {
+            "LF"
+        };
+        let pos = state.position().map_or(String::new(), |p| {
+            format!("Ln {}, Col {}", p.line + 1, p.scalar_column + 1)
+        });
+        let meta_seg = format!("│ {lang} │ {eol_tag} │ {indent_tag} │ {pos} │ ");
+        let notif_is_err = self.notification.starts_with("Error");
+        let notif_seg = if self.notification.is_empty() {
+            String::new()
+        } else {
+            format!(" │ {}", self.notification)
+        };
+        let notif_w = unicode_width::UnicodeWidthStr::width(notif_seg.as_str());
+        let file_w = unicode_width::UnicodeWidthStr::width(file_seg.as_str());
+        let focus_w = unicode_width::UnicodeWidthStr::width(focus_text.as_str());
+        let meta_w = unicode_width::UnicodeWidthStr::width(meta_seg.as_str())
+            + unicode_width::UnicodeWidthStr::width(lsp_label.as_str());
+        let compact_for_notif =
+            !notif_seg.is_empty() && mode_w + focus_w + file_w + meta_w + notif_w > width;
+
+        push_seg(mode_label, mode_surface, mode_style, true);
+        if compact_for_notif {
+            // Prioritize error/notification visibility on narrow terminals (e.g. 80x24).
+            if mode_w + focus_w + file_w + notif_w <= width {
+                if !focus_text.is_empty() {
+                    push_seg(&focus_text, Surface::Panel, Some(Role::Accent.into()), true);
+                }
+                push_seg(&file_seg, Surface::Raised, None, false);
+            } else if mode_w + file_w + notif_w <= width
+                || (!notif_is_err && mode_w + focus_w + file_w + 8 <= width)
+            {
+                push_seg(&file_seg, Surface::Raised, None, false);
+            }
+            let role = if notif_is_err {
+                Role::Error
+            } else {
+                Role::Muted
+            };
+            push_seg(&notif_seg, Surface::Raised, Some(role.into()), notif_is_err);
+            if used < width {
+                row.push_surface(
+                    &" ".repeat(width - used),
+                    Surface::Raised,
+                    None,
+                    false,
+                    false,
+                );
+            }
+            return row;
+        }
+        if !focus_text.is_empty() {
+            push_seg(&focus_text, Surface::Panel, Some(Role::Accent.into()), true);
+        }
+        push_seg(&file_seg, Surface::Raised, None, false);
+        if let Some(sel) = state.selection() {
+            let lo = sel.anchor.min(sel.head);
+            let hi = sel.anchor.max(sel.head);
+            let chars = hi.saturating_sub(lo) + 1;
+            push_seg(
+                &format!("[{chars}B] "),
+                Surface::Raised,
+                Some(Role::Warning.into()),
+                true,
+            );
+        }
+        push_seg(&meta_seg, Surface::Raised, Some(Role::Muted.into()), false);
+        push_seg(&lsp_label, Surface::Raised, Some(lsp_role.into()), false);
+        let (mut errs, mut warns) = (0usize, 0usize);
+        for d in self.active_diagnostics() {
+            if d.severity.contains("error") {
+                errs += 1;
+            } else if d.severity.contains("warning") {
+                warns += 1;
+            }
+        }
+        if errs > 0 || warns > 0 {
+            push_seg(" │ ", Surface::Raised, Some(Role::Muted.into()), false);
+            if errs > 0 {
+                push_seg(
+                    &format!("{errs}E "),
+                    Surface::Raised,
+                    Some(Role::Error.into()),
+                    true,
+                );
+            }
+            if warns > 0 {
+                push_seg(
+                    &format!("{warns}W"),
+                    Surface::Raised,
+                    Some(Role::Warning.into()),
+                    true,
+                );
+            }
+        }
+        if let Some((idx, total)) = state.last_search_info() {
+            push_seg(
+                &format!(" │ [{idx}/{total}]"),
+                Surface::Raised,
+                Some(Role::Warning.into()),
+                false,
+            );
+        }
+        if self.user.editor.auto_save {
+            push_seg(
+                " │ auto-save",
+                Surface::Raised,
+                Some(Role::Success.into()),
+                false,
+            );
+        }
+        if !self.notification.is_empty() {
+            let role = if self.notification.starts_with("Error") {
+                Role::Error
+            } else {
+                Role::Muted
+            };
+            push_seg(
+                &format!(" │ {}", self.notification),
+                Surface::Raised,
+                Some(role.into()),
+                self.notification.starts_with("Error"),
+            );
+        }
+        if used < width {
+            row.push_surface(
+                &" ".repeat(width - used),
+                Surface::Raised,
+                None,
+                false,
+                false,
+            );
+        }
+        row
+    }
     /// Mode | file | language | compiler | position | focus | message.
+    #[allow(dead_code)]
     fn status_line(&self) -> String {
         if self.viewing_binary() && self.focus == Focus::Editor {
             if let Some(view) = &self.binary {
@@ -4646,6 +6363,9 @@ impl Workspace {
     /// All workspace diagnostics (latest build/search matches plus live LSP and syntax diagnostics).
     fn all_problems(&self) -> Vec<&Diagnostic> {
         let mut out: Vec<&Diagnostic> = self.problems.iter().collect();
+        for d in &self.search_results {
+            out.push(d);
+        }
         for list in self
             .lsp_diagnostics
             .values()
@@ -4982,6 +6702,7 @@ impl Workspace {
         };
         Ok(())
     }
+    #[allow(dead_code)]
     fn diagnostic_badge(&self) -> String {
         let diags = self.active_diagnostics();
         if diags.is_empty() {
@@ -5031,9 +6752,8 @@ impl Workspace {
             return;
         }
         let top = self.documents[self.active].viewport().top;
-        let digits = self.editor().state().line_count().to_string().len();
-        let gutter = if width > digits + 3 { digits + 2 } else { 0 };
-        let body = frame.rows.len().saturating_sub(2);
+        let gutter = layout::gutter_width(self.editor().state(), width, 3, true);
+        let body = frame.rows.len().saturating_sub(1);
         let mut by_line: BTreeMap<usize, Vec<&Diagnostic>> = BTreeMap::new();
         for d in diags {
             by_line.entry(d.line).or_default().push(d);
@@ -5073,38 +6793,36 @@ impl Workspace {
                 'i'
             };
             // Paint gutter line-number prefix in error/warning colour and replace leading space with E/W.
-            // `Row::push_attrs` may coalesce the unstyled gutter with leading unstyled text on the line,
-            // so split cleanly at the exact `gutter` byte boundary.
             if gutter > 0 && !row.runs.is_empty() {
                 let first = &row.runs[0];
-                if first.text.len() >= gutter
-                    && first.text.is_char_boundary(gutter)
-                    && first.text.starts_with(' ')
-                    && first.text[..gutter]
-                        .trim()
-                        .bytes()
-                        .all(|b| b.is_ascii_digit())
+                let num_part = first.text.trim_end_matches(['│', '«', ' ']);
+                if first.text.starts_with(' ')
+                    && !num_part.trim().is_empty()
+                    && num_part.trim().bytes().all(|b| b.is_ascii_digit())
                 {
-                    let rest = first.text[gutter..].to_string();
-                    let orig_selected = first.selected;
-                    let orig_style = first.style;
-                    let orig_cell = first.cell;
-                    let mut gutter_text = String::with_capacity(gutter);
+                    let mut gutter_text = String::with_capacity(first.text.len());
                     gutter_text.push(sign);
-                    gutter_text.push_str(&first.text[1..gutter]);
+                    gutter_text.push_str(&first.text[1..]);
                     row.runs[0].text = gutter_text;
                     row.runs[0].style = Some(role.into());
-                    if !rest.is_empty() {
-                        row.runs.insert(
-                            1,
-                            layout::Run {
-                                text: rest,
-                                selected: orig_selected,
-                                style: orig_style,
-                                cell: orig_cell,
-                            },
-                        );
+                    row.runs[0].bold = true;
+                }
+            }
+            // Trim trailing `ActiveLine` padding spaces so inline diagnostics fit even on the cursor line.
+            let line_surface = row.runs.last().map_or(Surface::Default, |r| r.surface);
+            if line_surface == Surface::ActiveLine {
+                while let Some(last) = row.runs.last_mut() {
+                    if last.style.is_none() && last.surface == Surface::ActiveLine {
+                        let trimmed = last.text.trim_end_matches(' ');
+                        if trimmed.is_empty() {
+                            row.runs.pop();
+                            continue;
+                        }
+                        if trimmed.len() < last.text.len() {
+                            last.text.truncate(trimmed.len());
+                        }
                     }
+                    break;
                 }
             }
             // Append inline virtual diagnostic text after the line content if room remains.
@@ -5145,23 +6863,95 @@ impl Workspace {
                     out.push('…');
                 }
                 if !out.is_empty() {
-                    row.push_styled(&out, false, Some(role.into()));
+                    row.push_surface(&out, line_surface, Some(role.into()), false, false);
+                    let filled = used + UnicodeWidthStr::width(out.as_str());
+                    if line_surface == Surface::ActiveLine && filled < width {
+                        row.push_surface(
+                            &" ".repeat(width - filled),
+                            line_surface,
+                            None,
+                            false,
+                            false,
+                        );
+                    }
                 }
+            } else if line_surface == Surface::ActiveLine && used < width {
+                row.push_surface(&" ".repeat(width - used), line_surface, None, false, false);
             }
         }
-        // When the cursor sits on a diagnostic line and the editor's bottom hint row is idle,
-        // display the full diagnostic text in colour there so workspace notifications stay intact.
+        // Keep `"Normal <name>  L:C"` intact on the compact footer while appending cursor diagnostic/signature.
         if self.editor().input().command_prompt().is_none()
             && self.documents[self.active].session.message.is_empty()
         {
-            if let (Some((role, msg)), Some(hint_row)) =
-                (self.diagnostic_at_cursor(), frame.rows.last_mut())
-            {
-                let mut row = layout::label(&msg, width, false);
-                for run in &mut row.runs {
-                    run.style = Some(role.into());
+            if let (Some((role, msg)), Some(hint_row)) = (
+                self.diagnostic_at_cursor().or_else(|| {
+                    self.signature_hint
+                        .as_ref()
+                        .filter(|_| self.editor().input().mode() == Mode::Insert)
+                        .map(|s| (Role::Ai, s.clone()))
+                }),
+                frame.rows.last_mut(),
+            ) {
+                let content: String = hint_row.runs.iter().map(|r| r.text.as_str()).collect();
+                let trimmed = content.trim_end();
+                let used = UnicodeWidthStr::width(trimmed);
+                let msg_w = UnicodeWidthStr::width(msg.as_str());
+                if used + 3 + msg_w <= width {
+                    let mut next = Row::default();
+                    next.push_surface(
+                        trimmed,
+                        Surface::Panel,
+                        Some(Role::Muted.into()),
+                        false,
+                        false,
+                    );
+                    next.push_surface(
+                        " │ ",
+                        Surface::Panel,
+                        Some(Role::Muted.into()),
+                        false,
+                        false,
+                    );
+                    next.push_surface(&msg, Surface::Panel, Some(role.into()), false, false);
+                    let total = used + 3 + msg_w;
+                    if total < width {
+                        next.push_surface(
+                            &" ".repeat(width - total),
+                            Surface::Panel,
+                            None,
+                            false,
+                            false,
+                        );
+                    }
+                    *hint_row = next;
+                } else {
+                    // When the editor pane is narrow, show the full diagnostic message on the footer.
+                    let mut next = Row::default();
+                    let mut clipped = String::new();
+                    let mut cw_used = 0usize;
+                    for ch in msg.chars() {
+                        if ch.is_control() {
+                            continue;
+                        }
+                        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                        if cw_used + cw > width {
+                            break;
+                        }
+                        cw_used += cw;
+                        clipped.push(ch);
+                    }
+                    next.push_surface(&clipped, Surface::Panel, Some(role.into()), false, false);
+                    if cw_used < width {
+                        next.push_surface(
+                            &" ".repeat(width - cw_used),
+                            Surface::Panel,
+                            None,
+                            false,
+                            false,
+                        );
+                    }
+                    *hint_row = next;
                 }
-                *hint_row = row;
             }
         }
     }
@@ -5182,8 +6972,8 @@ impl Workspace {
         let mut lines = s.text.split('\n');
         let first = lines.next().unwrap_or("");
         let rest: Vec<&str> = lines.collect();
-        // Text rows end before the editor's two status rows.
-        let body = frame.rows.len().saturating_sub(2);
+        // Text rows end before the compact 1-line editor footer.
+        let body = frame.rows.len().saturating_sub(1);
         let Some(row) = frame.rows.get(y).filter(|_| y < body) else {
             return;
         };
@@ -5250,62 +7040,230 @@ impl Workspace {
             .and_then(|i| self.config.targets.get(i))
             .map(|t| t.name.as_str())
             .unwrap_or("host / unconfigured");
-        let mut rows = vec![layout::label(
-            &format!(
-                "EmbedIDE {} | {} | {project} | {target} | {}",
-                env!("CARGO_PKG_VERSION"),
-                self.build_status,
-                self.profile
-            ),
-            width,
+        let build_role = if self.build_status.starts_with("Succeeded") {
+            Role::Success
+        } else if self.build_status.starts_with("Failed") {
+            Role::Error
+        } else if self.build_status.starts_with("Running") {
+            Role::Warning
+        } else {
+            Role::Muted
+        };
+        let (lsp_role, lsp_tag) = self.lsp_status_badge();
+        let mut top_row = Row::default();
+        let mut tx = 0usize;
+        let mut push_top = |text: &str, surf: Surface, style: Option<Paint>, bold: bool| {
+            if tx >= width || text.is_empty() {
+                return;
+            }
+            let mut out = String::new();
+            for ch in text.chars() {
+                if ch.is_control() {
+                    continue;
+                }
+                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if tx + cw > width {
+                    break;
+                }
+                tx += cw;
+                out.push(ch);
+            }
+            if !out.is_empty() {
+                top_row.push_surface(&out, surf, style, bold, false);
+            }
+        };
+        push_top(
+            &format!(" EmbedIDE {} ", env!("CARGO_PKG_VERSION")),
+            Surface::Brand,
+            None,
             true,
-        )];
-        let mut tabs: String = self
-            .documents
+        );
+        push_top(" │ ", Surface::Raised, Some(Role::Muted.into()), false);
+        push_top(
+            &self.build_status,
+            Surface::Raised,
+            Some(build_role.into()),
+            true,
+        );
+        push_top(
+            &format!(" │ {project} │ {target} │ {} │ ", self.profile),
+            Surface::Raised,
+            Some(Role::Muted.into()),
+            false,
+        );
+        push_top(&lsp_tag, Surface::Raised, Some(lsp_role.into()), false);
+        let all_probs = self.all_problems();
+        let tot_e = all_probs
             .iter()
-            .enumerate()
-            .cycle()
-            .skip(self.active)
-            .take(self.documents.len())
-            .map(|(i, doc)| {
-                format!(
-                    "{}{}{}  ",
-                    if !self.binary_active && i == self.active {
-                        ">"
+            .filter(|d| d.severity.contains("error"))
+            .count();
+        let tot_w = all_probs
+            .iter()
+            .filter(|d| d.severity.contains("warning"))
+            .count();
+        if tot_e > 0 || tot_w > 0 {
+            push_top(" │ ", Surface::Raised, Some(Role::Muted.into()), false);
+            if tot_e > 0 {
+                push_top(
+                    &format!("{tot_e}E "),
+                    Surface::Raised,
+                    Some(Role::Error.into()),
+                    true,
+                );
+            }
+            if tot_w > 0 {
+                push_top(
+                    &format!("{tot_w}W"),
+                    Surface::Raised,
+                    Some(Role::Warning.into()),
+                    true,
+                );
+            }
+        }
+        if tx < width {
+            top_row.push_surface(&" ".repeat(width - tx), Surface::Raised, None, false, false);
+        }
+        let mut rows = vec![top_row];
+
+        // Non-rotating stable clickable tab strip (disambiguates duplicate basenames).
+        let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for doc in &self.documents {
+            let bn = doc
+                .editor()
+                .state()
+                .path()
+                .and_then(Path::file_name)
+                .map_or("[untitled]".to_string(), |n| {
+                    n.to_string_lossy().into_owned()
+                });
+            *name_counts.entry(bn).or_default() += 1;
+        }
+        let tab_label = |doc: &TuiEditor| -> String {
+            let path = doc.editor().state().path();
+            let bn = path
+                .and_then(Path::file_name)
+                .map_or("[untitled]".to_string(), |n| {
+                    n.to_string_lossy().into_owned()
+                });
+            if name_counts.get(&bn).copied().unwrap_or(0) > 1 {
+                if let Some(parent) = path.and_then(Path::parent).and_then(Path::file_name) {
+                    return format!("{}/{bn}", parent.to_string_lossy());
+                }
+            }
+            bn
+        };
+        let mut tab_row = Row::default();
+        let mut tab_x = 0usize;
+        self.hits.tabs.clear();
+        let total_tabs = self.documents.len();
+        let est_slot = 18usize;
+        let max_vis = (width / est_slot).max(1);
+        let mut win_start = if self.active >= max_vis {
+            self.active + 1 - max_vis
+        } else {
+            0
+        };
+        if win_start + max_vis > total_tabs {
+            win_start = total_tabs.saturating_sub(max_vis);
+        }
+        for (i, doc) in self.documents.iter().enumerate().skip(win_start) {
+            let active = !self.binary_active && i == self.active;
+            let name = tab_label(doc);
+            let mod_mark = if doc.editor().state().is_modified() {
+                "*"
+            } else {
+                ""
+            };
+            let prefix = if active { ">" } else { " " };
+            let core_text = format!("{prefix}{name}{mod_mark}");
+            let close_part = if active { " × " } else { "  " };
+            let full_w =
+                UnicodeWidthStr::width(core_text.as_str()) + UnicodeWidthStr::width(close_part);
+            if tab_x + full_w > width && i > self.active {
+                break;
+            }
+            let surf = if active {
+                Surface::Raised
+            } else {
+                Surface::Panel
+            };
+            let fg = if active {
+                Some(Role::Accent.into())
+            } else if !mod_mark.is_empty() {
+                Some(Role::Warning.into())
+            } else {
+                Some(Role::Muted.into())
+            };
+            let cw = UnicodeWidthStr::width(core_text.as_str());
+            let close_w = UnicodeWidthStr::width(close_part);
+            if tab_x + cw > width {
+                break;
+            }
+            tab_row.push_surface(&core_text, surf, fg, active, false);
+            if let Some(a) = Area::new(tab_x, 1, cw, 1) {
+                self.hits.tabs.push((a, TabHit::Doc(i)));
+            }
+            tab_x += cw;
+            if tab_x + close_w <= width {
+                tab_row.push_surface(
+                    close_part,
+                    surf,
+                    if active {
+                        Some(Role::Muted.into())
                     } else {
-                        " "
+                        None
                     },
-                    doc.editor()
-                        .state()
-                        .path()
-                        .and_then(Path::file_name)
-                        .map_or("[untitled]".into(), |name| name.to_string_lossy()),
-                    if doc.editor().state().is_modified() {
-                        "*"
-                    } else {
-                        ""
+                    false,
+                    false,
+                );
+                if active {
+                    if let Some(a) = Area::new(tab_x, 1, close_w, 1) {
+                        self.hits.tabs.push((a, TabHit::CloseDoc(i)));
                     }
-                )
-            })
-            .collect();
+                }
+                tab_x += close_w;
+            }
+        }
         if let Some(view) = &self.binary {
             let bname = view
                 .path()
                 .file_name()
                 .map_or("binary".into(), |n| n.to_string_lossy());
             let btab = format!(
-                "{}[BIN] {}{}  ",
+                "{}[BIN] {}{} ",
                 if self.binary_active { ">" } else { " " },
                 bname,
                 if view.file.is_modified() { "*" } else { "" }
             );
-            if self.binary_active {
-                tabs.insert_str(0, &btab);
-            } else {
-                tabs.push_str(&btab);
+            let bw = UnicodeWidthStr::width(btab.as_str());
+            if tab_x + bw <= width {
+                let surf = if self.binary_active {
+                    Surface::Raised
+                } else {
+                    Surface::Panel
+                };
+                let fg = if self.binary_active {
+                    Some(Role::Accent.into())
+                } else {
+                    Some(Role::Ai.into())
+                };
+                tab_row.push_surface(&btab, surf, fg, self.binary_active, false);
+                if let Some(a) = Area::new(tab_x, 1, bw, 1) {
+                    self.hits.tabs.push((a, TabHit::Binary));
+                }
+                tab_x += bw;
             }
         }
-        rows.push(layout::label(&tabs, width, false));
+        if tab_x < width {
+            tab_row.push_surface(
+                &" ".repeat(width - tab_x),
+                Surface::Panel,
+                None,
+                false,
+                false,
+            );
+        }
+        rows.push(tab_row);
         let area = height - 3;
         let bottom_focus = matches!(self.focus, Focus::Panel | Focus::Terminal);
         let panel_height = if self.panel_visible && bottom_focus && (height < 16 || width < 60) {
@@ -5339,22 +7297,29 @@ impl Workspace {
             let left = if side_width > 0 { side_width + 1 } else { 0 };
             let right = if ai_width > 0 { ai_width + 1 } else { 0 };
             let editor_width = width.saturating_sub(left + right);
-            self.hits = match (overlay_tree, overlay_ai) {
-                (true, _) => Hits {
-                    tree: Area::new(0, 2, width, editor_height),
-                    ..self.hits
-                },
-                (_, true) => Hits {
-                    assistant: Area::new(0, 2, width, editor_height),
-                    ..self.hits
-                },
-                _ => Hits {
-                    tree: Area::new(0, 2, side_width, editor_height),
-                    editor: Area::new(left, 2, editor_width, editor_height),
-                    assistant: Area::new(left + editor_width + 1, 2, ai_width, editor_height),
-                    ..self.hits
-                },
-            };
+            match (overlay_tree, overlay_ai) {
+                (true, _) => {
+                    self.hits.tree = Area::new(0, 2, width, editor_height);
+                    self.hits.editor = None;
+                    self.hits.assistant = None;
+                }
+                (_, true) => {
+                    self.hits.tree = None;
+                    self.hits.editor = None;
+                    self.hits.assistant = Area::new(0, 2, width, editor_height);
+                }
+                _ => {
+                    self.hits.tree = Area::new(0, 2, side_width, editor_height);
+                    self.hits.editor = Area::new(
+                        left,
+                        2,
+                        editor_width,
+                        editor_height.saturating_sub(1).max(1),
+                    );
+                    self.hits.assistant =
+                        Area::new(left + editor_width + 1, 2, ai_width, editor_height);
+                }
+            }
             if overlay_tree {
                 rows.extend(self.draw_tree(width, editor_height));
             } else if overlay_ai {
@@ -5364,9 +7329,27 @@ impl Workspace {
             } else {
                 self.documents[self.active].size =
                     ((editor_width + 1) as u16, editor_height as u16);
-                let mut frame = self.documents[self.active].frame()?;
-                self.ghost_text(&mut frame, editor_width);
+                let (matching_bracket, search_pattern, search_info) = {
+                    let st = self.documents[self.active].editor().state();
+                    (
+                        st.matching_bracket_pair(),
+                        st.last_search_pattern().map(str::to_string),
+                        st.last_search_info(),
+                    )
+                };
+                let opts = layout::ComposeOptions {
+                    compact_footer: true,
+                    min_gutter_digits: 3,
+                    relative_line_numbers: self.user.editor.relative_line_numbers,
+                    active_line_highlight: true,
+                    matching_bracket,
+                    search_pattern: search_pattern.as_deref(),
+                    search_info,
+                    gutter_divider: true,
+                };
+                let mut frame = self.documents[self.active].frame_with(&opts)?;
                 self.annotate_diagnostics(&mut frame, editor_width);
+                self.ghost_text(&mut frame, editor_width);
                 if self.binary_active {
                     if let Some(view) = &mut self.binary {
                         frame.rows = view.rows(editor_width, editor_height);
@@ -5394,13 +7377,23 @@ impl Workspace {
                 }
                 let mut tree = tree.into_iter();
                 let mut ai = ai.into_iter();
+                let tree_div_role = if self.focus == Focus::Explorer {
+                    Role::Accent
+                } else {
+                    Role::Muted
+                };
+                let ai_div_role = if self.focus == Focus::Assistant {
+                    Role::Accent
+                } else {
+                    Role::Muted
+                };
                 for editor_row in frame.rows.into_iter().take(editor_height) {
                     let mut row = Row::default();
                     if side_width > 0 {
                         let mut t = tree.next().unwrap_or_default();
                         pad(&mut t, side_width);
                         row.runs.extend(t.runs);
-                        row.push("|", false);
+                        row.push_styled("│", false, Some(tree_div_role.into()));
                     }
                     let mut e = editor_row;
                     if ai_width > 0 {
@@ -5408,7 +7401,7 @@ impl Workspace {
                     }
                     row.runs.extend(e.runs);
                     if ai_width > 0 {
-                        row.push("|", false);
+                        row.push_styled("│", false, Some(ai_div_role.into()));
                         row.runs.extend(ai.next().unwrap_or_default().runs);
                     }
                     rows.push(row);
@@ -5417,7 +7410,12 @@ impl Workspace {
         }
         rows.resize_with(2 + editor_height, Row::default);
         if let (Some(popup), Some(area), Some((x, y))) = (&self.popup, self.hits.editor, cursor) {
-            draw_popup(popup, area, (x, y), &mut rows);
+            self.hits.popup = draw_popup(popup, area, (x, y), &mut rows);
+        }
+        if let (Some(card), Some(area)) = (&self.hover_card, self.hits.editor) {
+            if card.doc == self.active && card.cursor == self.editor().state().cursor() {
+                draw_hover_card(&card.text, area, card.anchor, &mut rows);
+            }
         }
         if panel_height > 0 && self.panel == Panel::Terminal {
             let (term_rows, term_cursor) = self.draw_terminal(width, panel_height);
@@ -5426,9 +7424,10 @@ impl Workspace {
             }
             rows.extend(term_rows);
         } else {
-            rows.extend(self.draw_panel(width, panel_height));
+            let panel_rows = self.draw_panel(width, panel_height);
+            rows.extend(panel_rows);
         }
-        rows.push(layout::label(&self.status_line(), width, true));
+        rows.push(self.draw_status_bar(width));
         if let Some(dialog) = &self.dialog {
             cursor = None;
             let mut overlay = Vec::new();
@@ -5637,15 +7636,25 @@ impl Drop for Workspace {
 }
 
 /// Draw the popup under the cursor (above it when there is more room),
-/// starting at the column where the completed word begins and kept inside
-/// the editor area. The cursor row itself is never covered.
-fn draw_popup(popup: &Popup, area: Area, cursor: (u16, u16), rows: &mut [Row]) {
+/// returning its screen rectangle, item row count, and first shown index for mouse hit-testing.
+fn draw_popup(
+    popup: &Popup,
+    area: Area,
+    cursor: (u16, u16),
+    rows: &mut [Row],
+) -> Option<(Area, usize, usize)> {
     let (x, y) = (usize::from(cursor.0), usize::from(cursor.1));
     let (top, bottom) = (usize::from(area.y), usize::from(area.y + area.height));
     let (left, width) = (usize::from(area.x), usize::from(area.width));
     let below = bottom.saturating_sub(y + 1);
     let above = y.saturating_sub(top);
-    let wanted = popup.shown.len().min(popup::VISIBLE) + 1;
+    let has_doc = popup.chosen().is_some_and(|c| {
+        let doc = c.documentation.as_deref().unwrap_or("");
+        let sig = c.signature.as_deref().unwrap_or("");
+        !doc.trim().is_empty() || (!sig.trim().is_empty() && sig.trim() != c.detail.trim())
+    });
+    let doc_extra = if has_doc { 3 } else { 0 };
+    let wanted = popup.shown.len().min(popup::VISIBLE) + 1 + doc_extra;
     let room = if below >= wanted || below >= above {
         below
     } else {
@@ -5653,7 +7662,7 @@ fn draw_popup(popup: &Popup, area: Area, cursor: (u16, u16), rows: &mut [Row]) {
     };
     let (lines, w) = popup.rows(room, width);
     if lines.is_empty() {
-        return;
+        return None;
     }
     let word = UnicodeWidthStr::width(popup.query());
     let column = x
@@ -5670,6 +7679,321 @@ fn draw_popup(popup: &Popup, area: Area, cursor: (u16, u16), rows: &mut [Row]) {
             *row = popup::overlay(row, column, line, w);
         }
     }
+    let item_rows = lines.len().saturating_sub(1);
+    let first_index = match popup.selected {
+        Some(s) if item_rows > 0 && s >= item_rows => s + 1 - item_rows,
+        _ => 0,
+    };
+    Area::new(column, first, w, lines.len()).map(|a| (a, item_rows, first_index))
+}
+
+fn draw_hover_card(text: &str, area: Area, anchor: (u16, u16), rows: &mut [Row]) {
+    let max_w = usize::from(area.width).min(72);
+    let max_lines = usize::from(area.height).min(10).saturating_sub(2);
+    if max_w < 12 || max_lines == 0 {
+        return;
+    }
+    let inner = max_w - 2;
+    let mut wrapped: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let mut cur = String::new();
+        let mut used = 0usize;
+        for ch in line.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + cw > inner {
+                wrapped.push(std::mem::take(&mut cur));
+                used = 0;
+                if wrapped.len() >= max_lines {
+                    break;
+                }
+            }
+            cur.push(ch);
+            used += cw;
+        }
+        if !cur.is_empty() && wrapped.len() < max_lines {
+            wrapped.push(cur);
+        }
+        if wrapped.len() >= max_lines {
+            break;
+        }
+    }
+    if wrapped.is_empty() {
+        return;
+    }
+    let box_w = wrapped
+        .iter()
+        .map(|l| UnicodeWidthStr::width(l.as_str()))
+        .max()
+        .unwrap_or(10)
+        .min(inner)
+        + 2;
+    let h = wrapped.len() + 2;
+    let col =
+        usize::from(area.x + anchor.0).min(usize::from(area.x + area.width).saturating_sub(box_w));
+    let below =
+        usize::from(area.y + area.height).saturating_sub(usize::from(area.y + anchor.1) + 1);
+    let top = if below >= h {
+        usize::from(area.y + anchor.1) + 1
+    } else {
+        usize::from(area.y + anchor.1)
+            .saturating_sub(h)
+            .max(usize::from(area.y))
+    };
+    let border_line = "─".repeat(box_w.saturating_sub(2));
+    let mut top_r = Row::default();
+    top_r.push_surface(
+        &format!("┌{border_line}┐"),
+        Surface::Raised,
+        Some(Role::Accent.into()),
+        false,
+        false,
+    );
+    let mut bot_r = Row::default();
+    bot_r.push_surface(
+        &format!("└{border_line}┘"),
+        Surface::Raised,
+        Some(Role::Accent.into()),
+        false,
+        false,
+    );
+    if let Some(row) = rows.get_mut(top) {
+        *row = popup::overlay(row, col, &top_r, box_w);
+    }
+    for (i, line) in wrapped.iter().enumerate() {
+        let mut r = Row::default();
+        r.push_surface(
+            "│",
+            Surface::Raised,
+            Some(Role::Accent.into()),
+            false,
+            false,
+        );
+        r.push_surface(
+            &popup::fit(line, box_w - 2),
+            Surface::Raised,
+            None,
+            false,
+            false,
+        );
+        r.push_surface(
+            "│",
+            Surface::Raised,
+            Some(Role::Accent.into()),
+            false,
+            false,
+        );
+        if let Some(row) = rows.get_mut(top + 1 + i) {
+            *row = popup::overlay(row, col, &r, box_w);
+        }
+    }
+    if let Some(row) = rows.get_mut(top + 1 + wrapped.len()) {
+        *row = popup::overlay(row, col, &bot_r, box_w);
+    }
+}
+
+fn apply_manifest_debug(
+    debug: &mut embedide_core::config::DebugConfig,
+    manifest: Option<&Manifest>,
+) {
+    let Some(md) = manifest.and_then(Manifest::debug_settings) else {
+        return;
+    };
+    if let Some(gdb) = md.gdb {
+        debug.gdb = gdb;
+    }
+    if let Some(mode) = md.mode {
+        debug.mode = mode;
+    }
+    if let Some(remote) = md.remote {
+        debug.remote = remote;
+    }
+    if let Some(openocd) = md.openocd {
+        debug.openocd = Some(openocd);
+    }
+    if !md.configs.is_empty() {
+        debug.configs = md.configs;
+    }
+    if let Some(qemu) = md.qemu {
+        debug.qemu = Some(qemu);
+    }
+    if !md.qemu_args.is_empty() {
+        debug.qemu_args = md.qemu_args;
+    }
+    if let Some(elf) = md.elf {
+        debug.elf = elf;
+    }
+    if let Some(timeout) = md.timeout_secs {
+        debug.timeout_secs = timeout.clamp(1, 120);
+    }
+}
+
+fn collect_workspace_files(root: &Path, limit: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if out.len() >= limit {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = entries.filter_map(Result::ok).collect();
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(
+                name_str.as_ref(),
+                ".git" | "target" | "node_modules" | ".embedide-build"
+            ) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                out.push(path);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn fallback_project_search(
+    root: &Path,
+    query: &str,
+    ignore_case: bool,
+    limit: usize,
+) -> Vec<Diagnostic> {
+    let needle = if ignore_case {
+        query.to_lowercase()
+    } else {
+        query.to_string()
+    };
+    let mut out = Vec::new();
+    for path in collect_workspace_files(root, 2000) {
+        if out.len() >= limit {
+            break;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > 512 * 1024 || embedide_core::binary::looks_binary(&path) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for (i, line) in text.lines().enumerate() {
+            let hay = if ignore_case {
+                line.to_lowercase()
+            } else {
+                line.to_string()
+            };
+            if let Some(pos) = hay.find(&needle) {
+                let col = hay[..pos].chars().count() + 1;
+                out.push(Diagnostic {
+                    severity: "match".into(),
+                    message: line.trim_end().chars().take(240).collect(),
+                    file: Some(path.clone()),
+                    line: i + 1,
+                    column: col,
+                    code: None,
+                    source: "search".into(),
+                });
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn fuzzy_score(text: &str, query_lower: &str) -> Option<i32> {
+    let t = text.to_lowercase();
+    let mut t_chars = t.char_indices().peekable();
+    let mut score = 0i32;
+    let mut prev_pos: Option<usize> = None;
+    for qc in query_lower.chars() {
+        let mut found = None;
+        for (idx, tc) in t_chars.by_ref() {
+            if tc == qc {
+                found = Some(idx);
+                break;
+            }
+        }
+        let pos = found?;
+        if let Some(prev) = prev_pos {
+            if pos == prev + 1 {
+                score += 8;
+            } else {
+                score -= 1;
+            }
+        }
+        if pos == 0
+            || t.as_bytes()
+                .get(pos.saturating_sub(1))
+                .is_some_and(|b| matches!(b, b' ' | b'_' | b'-' | b'/' | b':'))
+        {
+            score += 12;
+        }
+        prev_pos = Some(pos);
+    }
+    Some(score)
+}
+
+fn split_escaped_slash(input: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'/' {
+            out.push(&input[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(&input[start..]);
+    out
+}
+
+fn word_under_cursor(state: &embedide_editor::EditorState) -> Option<String> {
+    let cursor = state.cursor();
+    let lr = state.line_range(state.position().ok()?.line)?;
+    let line = state.buffer().slice(lr.clone()).ok()?;
+    let rel = cursor.saturating_sub(lr.start).min(line.len());
+    let is_id = |c: char| c.is_alphanumeric() || c == '_';
+    let start = line[..rel]
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !is_id(c))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let end = line[rel..]
+        .find(|c| !is_id(c))
+        .map_or(line.len(), |i| rel + i);
+    (start < end).then(|| line[start..end].to_string())
 }
 
 /// Assembly completion: labels of the file, then the dialect's mnemonics
@@ -5743,11 +8067,29 @@ fn indent_style(config: &NativeConfig, state: &embedide_editor::EditorState) -> 
 
 /// Key bindings whose command id does not exist (a typo would otherwise
 /// leave the key silently unbound).
-fn unknown_key_commands(config: &NativeConfig) -> Vec<String> {
-    config
-        .keys
-        .iter()
-        .filter(|(id, _)| !COMMANDS.iter().any(|(command, _)| command == id))
+fn unknown_key_commands_map(keys: &BTreeMap<String, String>) -> Vec<String> {
+    const BUILTIN_ACTIONS: &[&str] = &[
+        "palette",
+        "save",
+        "focus",
+        "panel",
+        "prev_panel",
+        "next_document",
+        "prev_document",
+        "find_in_file",
+        "replace_in_file",
+        "goto_definition",
+        "jump_back",
+        "hover",
+        "references",
+        "rename_symbol",
+        "debug_qemu",
+    ];
+    keys.iter()
+        .filter(|(id, _)| {
+            !COMMANDS.iter().any(|(command, _)| command == id)
+                && !BUILTIN_ACTIONS.contains(&id.as_str())
+        })
         .map(|(id, chord)| {
             format!("Key binding {chord} names unknown command {id:?}; Ctrl+K lists command ids")
         })
@@ -5774,25 +8116,27 @@ fn language_of(path: Option<&Path>) -> &'static str {
     let ext = path
         .and_then(Path::extension)
         .and_then(|e| e.to_str())
-        .unwrap_or("");
-    match ext {
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
         "c" | "h" => "c",
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" => "cpp",
         "rs" => "rust",
         "zig" => "zig",
-        "s" | "S" | "sx" | "asm" | "nasm" | "inc" => "asm",
-        "f" | "F" | "for" | "FOR" | "ftn" | "FTN" | "f90" | "F90" | "f95" | "F95" | "f03"
-        | "F03" | "f08" | "F08" | "f18" | "F18" | "fpp" | "FPP" => "fortran",
-        "r" | "R" | "rmd" | "Rmd" | "qmd" => "r",
+        "go" => "go",
+        "sh" | "bash" | "zsh" | "fish" => "sh",
+        "s" | "sx" | "asm" | "nasm" | "inc" => "asm",
+        "f" | "for" | "ftn" | "f90" | "f95" | "f03" | "f08" | "f18" | "fpp" => "fortran",
+        "r" | "rmd" | "qmd" => "r",
         "toml" => "toml",
         "json" => "json",
         "md" => "markdown",
         "py" => "python",
         "ld" | "lds" => "linker-script",
-        "mk" => "make",
+        "mk" | "mak" => "make",
         _ if path
             .and_then(Path::file_name)
-            .is_some_and(|n| n == "Makefile" || n == "makefile") =>
+            .is_some_and(|n| n == "Makefile" || n == "makefile" || n == "GNUmakefile") =>
         {
             "make"
         }
@@ -5824,26 +8168,38 @@ fn pad(row: &mut Row, width: usize) {
 }
 
 /// Insert `text` (shown in inverse video) at display column `col`, truncating at `width`.
-/// Cells of the line-number gutter (`" 12 "`) at the start of an editor row.
+/// Display cells of the line-number gutter (`" 12│ "` or `" 12 "`) at the start of an editor row.
 fn gutter_width(row: &Row) -> usize {
     let text: String = row.runs.iter().map(|r| r.text.as_str()).collect();
-    let b = text.as_bytes();
-    let mut i = 0;
-    if matches!(b.first(), Some(b'E' | b'W' | b'i')) {
-        i += 1;
+    let mut chars = text.chars().peekable();
+    let mut cells = 0usize;
+    if matches!(chars.peek(), Some('E' | 'W' | 'i')) {
+        chars.next();
+        cells += 1;
     }
-    while i < b.len() && b[i] == b' ' {
-        i += 1;
+    while matches!(chars.peek(), Some(' ')) {
+        chars.next();
+        cells += 1;
     }
-    let digits = i;
-    while i < b.len() && b[i].is_ascii_digit() {
-        i += 1;
+    let before_digits = cells;
+    while matches!(chars.peek(), Some(c) if c.is_ascii_digit()) {
+        chars.next();
+        cells += 1;
     }
-    if i > digits && b.get(i) == Some(&b' ') {
-        i + 1
-    } else {
-        0
+    if cells > before_digits {
+        match chars.next() {
+            Some('│' | '«') => {
+                cells += 1;
+                if matches!(chars.next(), Some(' ')) {
+                    cells += 1;
+                }
+                return cells;
+            }
+            Some(' ') => return cells + 1,
+            _ => {}
+        }
     }
+    0
 }
 
 fn insert_at(row: &Row, col: usize, text: &str, width: usize) -> Row {
@@ -5885,10 +8241,13 @@ fn insert_at(row: &Row, col: usize, text: &str, width: usize) -> Row {
         for ch in run.text.chars() {
             if !inserted && used >= col {
                 if !piece.is_empty() {
-                    out.push_attrs(
+                    out.push_full(
                         &std::mem::take(&mut piece),
                         run.selected,
                         run.style,
+                        run.surface,
+                        run.bold,
+                        run.underline,
                         run.cell,
                     );
                 }
@@ -5899,7 +8258,15 @@ fn insert_at(row: &Row, col: usize, text: &str, width: usize) -> Row {
             let w = ch.width().unwrap_or(0);
             if used + w > width {
                 if !piece.is_empty() {
-                    out.push_attrs(&piece, run.selected, run.style, run.cell);
+                    out.push_full(
+                        &piece,
+                        run.selected,
+                        run.style,
+                        run.surface,
+                        run.bold,
+                        run.underline,
+                        run.cell,
+                    );
                 }
                 break 'runs;
             }
@@ -5907,7 +8274,15 @@ fn insert_at(row: &Row, col: usize, text: &str, width: usize) -> Row {
             used += w;
         }
         if !piece.is_empty() {
-            out.push_attrs(&piece, run.selected, run.style, run.cell);
+            out.push_full(
+                &piece,
+                run.selected,
+                run.style,
+                run.surface,
+                run.bold,
+                run.underline,
+                run.cell,
+            );
         }
     }
     if !inserted && !text.is_empty() {
@@ -5979,9 +8354,12 @@ fn help_lines(keys: &BTreeMap<String, String>, keyboard_enhanced: bool) -> Vec<S
         "        Normal/Visual: Tab / Shift+Tab shift the line(s). Paste is never re-indented",
         "COMPLETE While typing (2+ letters) a popup lists words or language-server items; nothing is selected:",
         "        Down/Ctrl+N, Up/Ctrl+P select, then Tab or Enter accept. Without a selection Tab and Enter work as usual",
-        "        Ctrl+Space asks explicitly and selects the first item; Esc closes it and leaves Insert mode",
-        "        Servers: rust-analyzer (Rust), clangd (C/C++), zls (Zig), fortls (Fortran), R languageserver when installed; otherwise project/language completion",
-        "        Ctrl+S save | Ctrl+W close document | F10 next document | Ctrl+P find file | Ctrl+Q quit",
+        "        Ctrl+Space asks explicitly and selects the first item; Ctrl+E closes keeping Insert; Esc closes and leaves Insert",
+        "        Servers: rust-analyzer (Rust), clangd (C/C++), zls (Zig), gopls (Go), pyright/pylsp (Python), fortls (Fortran), R",
+        "        LSP: gd/F12 definition | Ctrl+O jump back | K hover | gr/Shift+F12 references | Shift+F6 rename symbol",
+        "        Ctrl+S save | Ctrl+F search file | Ctrl+H replace | :%s/a/b/g | Ctrl+Shift+F project search | Ctrl+P find file",
+        "        Ctrl+W close | F10/Ctrl+PgDn next tab | Shift+F10/Ctrl+PgUp prev tab | Shift+F4 prev panel | Ctrl+Q quit",
+        "        :set rnu/nornu relative line numbers | :set autopairs/noautopairs auto-close brackets & quotes",
         "BUILD   F5 build | F7 cargo check | F8 cancel | F3 problems: j/k select, Enter jumps to the source line",
         "        Compilers come from embedide.toml and config.toml (Settings panel); compilers are downloaded only if your config.toml requires them",
         "TERMINAL Alt+3: your shell in a real pseudo-terminal; all keys go to it except the panel keys (Alt+1/2/3)",
@@ -5996,7 +8374,7 @@ fn help_lines(keys: &BTreeMap<String, String>, keyboard_enhanced: bool) -> Vec<S
         "AGENT   /agent <task>: Claude Code / Codex CLI edit files and run builds in the project under /policy;",
         "        y/a/n answer approvals, /changes /review /revert, /fix, /cancel stops everything; /skills, /skill <name>",
         "        AI is optional: without a provider the IDE works fully offline. EMBEDIDE_AI_OFFLINE=1 blocks requests",
-        "EXPLORER j/k move, Enter/Right open or expand, Left collapse, n new file, Delete delete, r refresh, Esc editor",
+        "EXPLORER j/k move, Enter/Right open or expand, Left collapse, n file, N dir, R rename, d/Delete delete, . hidden, r refresh, Esc editor",
         "PANEL   j/k scroll, PgUp/PgDn, End follow, / filter, Tab next panel, Esc editor",
         "Debugging, flashing and serial run only from explicit commands (Ctrl+K: debug, flash, serial).",
     ])
@@ -6342,9 +8720,9 @@ mod tests {
         );
         ws.frame().unwrap();
         let editor = ws.hits.editor.unwrap();
-        // Gutter is 2 digits + 2 cells. Line 3 "line 3<tab>x中y": column 12 is
+        // Gutter is 3 digits + `│ ` = 6 cells. Line 3 "line 3<tab>x中y": column 10 is
         // the 中 (tab stops at 4 → "line 3" 0..6, tab 6..8, x 8, 中 9..11, y 11).
-        ws.handle(click(editor.x + 4 + 10, editor.y + 2));
+        ws.handle(click(editor.x + 6 + 10, editor.y + 2));
         assert_eq!(ws.focus(), Focus::Editor);
         let state = ws.editor().state();
         let line = state.line_range(2).unwrap();
@@ -6353,11 +8731,16 @@ mod tests {
             "line 3\tx".len(),
             "click on 中 selects it"
         );
-        // Wheel moves the editor three lines per notch.
-        ws.handle(wheel(true, editor.x + 5, editor.y));
-        assert_eq!(ws.editor().state().position().unwrap().line, 5);
-        ws.handle(wheel(false, editor.x + 5, editor.y));
-        assert_eq!(ws.editor().state().position().unwrap().line, 2);
+        // Wheel scrolls viewport by 3 lines while keeping column (clamps cursor only if off-screen).
+        let before_col = ws.editor().state().position().unwrap().scalar_column;
+        ws.handle(wheel(true, editor.x + 6, editor.y));
+        assert_eq!(ws.documents[ws.active].viewport().top, 3);
+        assert_eq!(
+            ws.editor().state().position().unwrap().scalar_column,
+            before_col
+        );
+        ws.handle(wheel(false, editor.x + 6, editor.y));
+        assert_eq!(ws.documents[ws.active].viewport().top, 0);
         // Clicking the bottom panel area while it shows the terminal focuses the shell.
         ws.terminal =
             Some(TerminalPane::spawn("/bin/sh", &dir, &BTreeMap::new(), &[], 10, 80).unwrap());
@@ -6508,8 +8891,8 @@ mod tests {
             .iter()
             .map(|r| r.text.as_str())
             .collect::<String>();
-        assert!(below.contains(">数据量"), "{below}");
-        let prefix: String = below.chars().take_while(|&c| c != '>').collect();
+        assert!(below.contains("▸数据量"), "{below}");
+        let prefix: String = below.chars().take_while(|&c| c != '▸').collect();
         assert_eq!(
             UnicodeWidthStr::width(prefix.as_str()),
             usize::from(cx) - 2,
@@ -7211,7 +9594,7 @@ mod tests {
             "      |            1",
             "Error: Symbol 'result' at (1) has no IMPLICIT type",
         ] {
-            if let Some(d) = ws.diag_parser.feed(line) {
+            if let Some(d) = ws.diag_parsers[0].feed(line) {
                 ws.problems.push(d);
             }
         }
@@ -7238,13 +9621,13 @@ mod tests {
             .collect();
         // Line 3 has W gutter marker + inline warning; line 4 has E gutter marker + inline error.
         let line3 = rows.iter().find(|r| r.contains("real :: x = 20")).unwrap();
-        assert!(line3.contains("W3 "), "expected W3 gutter: {line3}");
+        assert!(line3.contains("W  3│"), "expected W  3│ gutter: {line3}");
         assert!(
             line3.contains("← W: Unused variable 'x'"),
             "expected inline warning: {line3}"
         );
         let line4 = rows.iter().find(|r| r.contains("print *, result")).unwrap();
-        assert!(line4.contains("E4 "), "expected E4 gutter: {line4}");
+        assert!(line4.contains("E  4│"), "expected E  4│ gutter: {line4}");
         assert!(
             line4.contains("← E: Symbol 'result' at (1)"),
             "expected inline error: {line4}"
@@ -7336,6 +9719,33 @@ mod tests {
             "saved content missing fix: {on_disk}"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn svd_commands_and_readonly_eval_guard_work_in_workspace() {
+        let dir = std::env::temp_dir().join(format!("embed-ws-svd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("mcu.svd"),
+            r#"<device><name>DEMO</name><width>32</width><peripherals>
+            <peripheral><name>GPIOA</name><baseAddress>0x40020000</baseAddress>
+            <addressBlock><offset>0x0</offset><size>0x400</size></addressBlock>
+            <registers><register><name>MODER</name><addressOffset>0x0</addressOffset><size>32</size>
+            <fields><field><name>MODER0</name><bitRange>[1:0]</bitRange></field></fields>
+            </register></registers></peripheral></peripherals></device>"#,
+        )
+        .unwrap();
+        let mut ws = Workspace::open(&dir, 100, 30).unwrap();
+        ws.host_command("svd mcu.svd").unwrap();
+        assert!(ws.debug_svd_view.contains("DEMO"));
+        ws.host_command("periph GPIOA").unwrap();
+        assert!(ws.debug_svd_view.contains("MODER"));
+        ws.host_command("reg GPIOA.MODER").unwrap();
+        assert!(ws.debug_svd_view.contains("MODER0[1:0]"));
+        // Read-only guard must block mutating register writes.
+        assert!(ws.host_command("eval *(uint32_t*)0x40020000 = 1").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -4,7 +4,7 @@
 use super::layout::{self, Row};
 use super::theme::Role;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use embedide_core::{binary, disasm, elf};
+use embedide_core::{binary, binintel, disasm, elf};
 use embedide_editor::syntax::Highlight;
 use std::{path::Path, sync::mpsc, thread};
 
@@ -25,6 +25,8 @@ enum ElfTab {
     Segments,
     Sections,
     Symbols,
+    Memory,
+    Relocs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +137,67 @@ impl BinaryView {
     /// Path of the file.
     pub fn path(&self) -> &Path {
         self.file.path()
+    }
+
+    /// Scroll the active binary view by `delta` rows (positive = down).
+    pub fn scroll_wheel(&mut self, delta: isize) {
+        match self.mode {
+            Mode::Hex => {
+                let per = self.per_row as i64;
+                let step = (delta as i64) * per;
+                let last_row = (self.file.len().saturating_sub(1)) / self.per_row as u64;
+                let max_top = last_row.saturating_mul(self.per_row as u64);
+                let next_top = (self.top as i64)
+                    .saturating_add(step)
+                    .clamp(0, max_top as i64) as u64;
+                self.top = (next_top / self.per_row as u64) * self.per_row as u64;
+                let visible_end = self
+                    .top
+                    .saturating_add((self.height.max(1) as u64) * self.per_row as u64);
+                if self.cursor < self.top {
+                    self.cursor = self.top;
+                } else if self.cursor >= visible_end {
+                    self.cursor = visible_end
+                        .saturating_sub(self.per_row as u64)
+                        .min(self.file.len().saturating_sub(1));
+                }
+            }
+            Mode::Elf => {
+                if delta < 0 {
+                    self.elf_sel = self.elf_sel.saturating_sub((-delta) as usize);
+                } else {
+                    self.elf_sel = self.elf_sel.saturating_add(delta as usize);
+                }
+            }
+            Mode::Disasm => {
+                if delta < 0 {
+                    self.dis_sel = self.dis_sel.saturating_sub((-delta) as usize);
+                } else {
+                    self.dis_sel = self.dis_sel.saturating_add(delta as usize);
+                }
+            }
+        }
+    }
+
+    /// Handle a left-click at row `row` (0-based inside the binary view area).
+    pub fn click_row(&mut self, row: usize) {
+        match self.mode {
+            Mode::Hex => {
+                let target = self
+                    .top
+                    .saturating_add((row as u64).saturating_mul(self.per_row as u64));
+                if !self.file.is_empty() {
+                    self.cursor = target.min(self.file.len() - 1);
+                }
+            }
+            Mode::Elf if row >= 2 => {
+                self.elf_sel = self.elf_top.saturating_add(row - 2);
+            }
+            Mode::Disasm if row >= 1 => {
+                self.dis_sel = self.dis_top.saturating_add(row - 1);
+            }
+            _ => {}
+        }
     }
 
     /// Drop cached ELF/disassembly state after saving patched bytes to disk.
@@ -518,6 +581,11 @@ impl BinaryView {
                 ElfTab::Segments => e.segments.len(),
                 ElfTab::Sections => e.sections.len(),
                 ElfTab::Symbols => e.symbols.len(),
+                ElfTab::Memory => {
+                    let rep = binintel::analyze_memory(e, binintel::MemoryLimits::default(), 15);
+                    11 + rep.top_symbols.len()
+                }
+                ElfTab::Relocs => e.relocations.len(),
             },
             Err(_) => 0,
         }
@@ -530,6 +598,8 @@ impl BinaryView {
             KeyCode::Char('2') => self.tab = ElfTab::Segments,
             KeyCode::Char('3') => self.tab = ElfTab::Sections,
             KeyCode::Char('4') => self.tab = ElfTab::Symbols,
+            KeyCode::Char('5') => self.tab = ElfTab::Memory,
+            KeyCode::Char('6') => self.tab = ElfTab::Relocs,
             KeyCode::Up | KeyCode::Char('k') => self.elf_sel = self.elf_sel.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
                 self.elf_sel = (self.elf_sel + 1).min(len.saturating_sub(1))
@@ -539,7 +609,7 @@ impl BinaryView {
             KeyCode::Enter => self.elf_enter(),
             _ => {}
         }
-        if matches!(code, KeyCode::Char('1'..='4')) {
+        if matches!(code, KeyCode::Char('1'..='6')) {
             self.elf_sel = 0;
             self.elf_top = 0;
         }
@@ -582,6 +652,34 @@ impl BinaryView {
                 }
             }
             ElfTab::Header => self.goto_offset(0),
+            ElfTab::Memory => {
+                let rep = binintel::analyze_memory(&e, binintel::MemoryLimits::default(), 15);
+                if let Some(sym) = sel.checked_sub(11).and_then(|i| rep.top_symbols.get(i)) {
+                    if let Some(offset) = e.file_offset(sym.addr) {
+                        self.goto_offset(offset);
+                    } else {
+                        self.message = format!("{} @ 0x{:x} ({} B)", sym.name, sym.addr, sym.size);
+                    }
+                }
+            }
+            ElfTab::Relocs => {
+                if let Some(rel) = e.relocations.get(sel) {
+                    if let Some(offset) = e.file_offset(rel.offset) {
+                        self.goto_offset(offset);
+                    } else {
+                        self.message = format!(
+                            "{} @ 0x{:x} -> {}",
+                            rel.kind,
+                            rel.offset,
+                            if rel.sym_name.is_empty() {
+                                "<local>"
+                            } else {
+                                &rel.sym_name
+                            }
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -709,7 +807,7 @@ impl BinaryView {
             None => match (self.mode, self.editing) {
                 (Mode::Hex, true) => "EDIT: hex digits replace bytes · arrows move · Esc navigation · w save (asks) · u undo".into(),
                 (Mode::Hex, false) => HELP.into(),
-                (Mode::Elf, _) => "ELF: 1 header · 2 segments · 3 sections · 4 symbols · j/k select · Enter open · / find · Tab next view · q close".into(),
+                (Mode::Elf, _) => "ELF: 1 header · 2 segments · 3 sections · 4 symbols · 5 memory/ABI · 6 relocs · j/k · Enter · / find · Tab · q".into(),
                 (Mode::Disasm, _) => "DISASM: j/k · g address · / search · n next · m main · [ ] sections · s Intel/AT&T · Enter → hex · q close".into(),
             },
         };
@@ -795,7 +893,7 @@ impl BinaryView {
         };
         let mut out = vec![layout::label(
             &format!(
-                "ELF{} {} | {} | {} | entry 0x{:x}   [1] header  [2] segments ({})  [3] sections ({})  [4] symbols ({})  Enter opens · / find",
+                "ELF{} {} | {} | {} | entry 0x{:x}  [1]hdr [2]seg({}) [3]sec({}) [4]sym({}) [5]mem [6]rel({})",
                 e.class,
                 if e.little { "LE" } else { "BE" },
                 e.machine,
@@ -803,7 +901,8 @@ impl BinaryView {
                 e.entry,
                 e.segments.len(),
                 e.sections.len(),
-                e.symbols.len()
+                e.symbols.len(),
+                e.relocations.len()
             ),
             width,
             false,
@@ -813,25 +912,37 @@ impl BinaryView {
                 let mut v = vec![
                     format!("Class:        ELF{} ({}-bit)", e.class, e.class),
                     format!("Endianness:   {}", if e.little { "little" } else { "big" }),
-                    format!("Machine:      {} (e_machine {})", e.machine, e.machine_id),
+                    format!(
+                        "Machine:      {} (e_machine {}, flags 0x{:x})",
+                        e.machine, e.machine_id, e.flags
+                    ),
                     format!("Type:         {}", e.kind),
                     format!("OS/ABI:       {}", e.osabi),
                     format!("Entry point:  0x{:x}", e.entry),
                     format!("Segments:     {}", e.segments.len()),
                     format!("Sections:     {}", e.sections.len()),
                     format!("Symbols:      {}", e.symbols.len()),
+                    format!("Relocations:  {}", e.relocations.len()),
+                    format!(
+                        "DWARF:        {}",
+                        if e.dwarf_sections.is_empty() {
+                            "none".into()
+                        } else {
+                            e.dwarf_sections.join(", ")
+                        }
+                    ),
                 ];
                 v.extend(e.notes.iter().map(|n| format!("Note: {n}")));
                 v
             }
             ElfTab::Segments => std::iter::once(format!(
-                "{:<14} {:>10} {:>18} {:>10} {:>10} FLAGS",
-                "TYPE", "OFFSET", "VADDR", "FILESZ", "MEMSZ"
+                "{:<14} {:>10} {:>18} {:>18} {:>10} {:>10} FLAGS",
+                "TYPE", "OFFSET", "VADDR", "PADDR", "FILESZ", "MEMSZ"
             ))
             .chain(e.segments.iter().map(|s| {
                 format!(
-                    "{:<14} {:>#10x} {:>#18x} {:>#10x} {:>#10x} {}",
-                    s.kind, s.offset, s.vaddr, s.filesz, s.memsz, s.flags
+                    "{:<14} {:>#10x} {:>#18x} {:>#18x} {:>#10x} {:>#10x} {}",
+                    s.kind, s.offset, s.vaddr, s.paddr, s.filesz, s.memsz, s.flags
                 )
             }))
             .collect(),
@@ -859,6 +970,40 @@ impl BinaryView {
                     s.bind,
                     s.name,
                     if s.dynamic { " (dynamic)" } else { "" }
+                )
+            }))
+            .collect(),
+            ElfTab::Memory => {
+                let rep = binintel::analyze_memory(&e, binintel::MemoryLimits::default(), 15);
+                let abi = binintel::inspect_abi(&e);
+                let mut rows = vec![
+                    "METRIC / TOP SYMBOLS & ABI SUMMARY".to_string(),
+                    format!("Flash / ROM : {:>10} B  (.text={} B, .rodata={} B, .data={} B, other={} B)", rep.flash_bytes, rep.text_bytes, rep.rodata_bytes, rep.data_bytes, rep.other_alloc_bytes),
+                    format!("RAM total   : {:>10} B  (.data={} B + .bss={} B)", rep.ram_bytes, rep.data_bytes, rep.bss_bytes),
+                    format!("ABI         : {} ELF{} {}{}", abi.machine, abi.bits, abi.endian, if abi.abi_notes.is_empty() { String::new() } else { format!(" ({})", abi.abi_notes.join(", ")) }),
+                    format!("Debug/Link  : {} | interp: {}", if abi.stripped { "stripped" } else if abi.dwarf_sections.is_empty() { "symtab (no DWARF)" } else { "DWARF present" }, abi.interp.as_deref().unwrap_or("static / freestanding")),
+                    "--- Largest sized symbols ---".to_string(),
+                ];
+                for sym in &rep.top_symbols {
+                    rows.push(format!(
+                        "{:>8} B  {:<6} {:<14} {:>#14x}  {}",
+                        sym.size, sym.kind, sym.section, sym.addr, sym.name
+                    ));
+                }
+                rows
+            }
+            ElfTab::Relocs => std::iter::once(format!(
+                "{:<18} {:>16} {:>6} {:>10} {}",
+                "SECTION", "OFFSET", "TYPE", "ADDEND", "SYMBOL"
+            ))
+            .chain(e.relocations.iter().map(|r| {
+                let add = r
+                    .addend
+                    .map(|a| format!("{a:+}"))
+                    .unwrap_or_else(|| "-".into());
+                format!(
+                    "{:<18} {:>#16x} {:>6} {:>10} {}",
+                    r.section, r.offset, r.kind, add, r.sym_name
                 )
             }))
             .collect(),
@@ -983,17 +1128,30 @@ impl BinaryView {
     }
 }
 
-/// Cut a row to `width` cells (all content here is ASCII).
+/// Cut a row to `width` terminal display cells without splitting wide Unicode characters.
 fn clip(row: Row, width: usize) -> Row {
+    use unicode_width::UnicodeWidthChar;
     let mut out = Row::default();
     let mut used = 0;
     for run in row.runs {
         if used >= width {
             break;
         }
-        let take: String = run.text.chars().take(width - used).collect();
-        used += take.chars().count();
-        out.push_attrs(&take, run.selected, run.style, run.cell);
+        let mut take = String::new();
+        for ch in run.text.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            let w = ch.width().unwrap_or(0);
+            if used + w > width {
+                break;
+            }
+            used += w;
+            take.push(ch);
+        }
+        if !take.is_empty() {
+            out.push_attrs(&take, run.selected, run.style, run.cell);
+        }
     }
     out
 }

@@ -63,6 +63,19 @@ impl TuiEditor {
             self.size,
         )
     }
+    /// Compose a frame using explicit workspace presentation options.
+    pub fn frame_with(
+        &mut self,
+        opts: &layout::ComposeOptions<'_>,
+    ) -> Result<Frame, FrontendError> {
+        layout::compose_with(
+            self.session.editor(),
+            self.session.message(),
+            &mut self.viewport,
+            self.size,
+            opts,
+        )
+    }
     /// Consume a frontend-neutral IDE request emitted by a Normal-mode leader chord.
     pub fn take_ide_action(&mut self) -> Option<IdeAction> {
         self.ide_action.take()

@@ -13,10 +13,33 @@ use std::{
     io,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Once,
     },
     time::Duration,
 };
+
+static PANIC_HOOK: Once = Once::new();
+
+fn install_panic_hook() {
+    PANIC_HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = execute!(
+                io::stdout(),
+                DisableMouseCapture,
+                PopKeyboardEnhancementFlags,
+                SetAttribute(Attribute::Reset),
+                SetCursorStyle::DefaultUserShape,
+                EnableLineWrap,
+                DisableBracketedPaste,
+                Show,
+                LeaveAlternateScreen
+            );
+            let _ = terminal::disable_raw_mode();
+            prev(info);
+        }));
+    });
+}
 
 /// Result of waiting for terminal input without entering `crossterm` on a closed TTY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +98,7 @@ impl TerminalGuard {
         guard.raw = true;
         // Set ownership before writing: partial writes must still attempt cleanup.
         guard.screen = true;
+        install_panic_hook();
         execute!(
             io::stdout(),
             EnterAlternateScreen,
@@ -100,11 +124,12 @@ impl TerminalGuard {
     pub fn set_mouse(&mut self, on: bool) -> io::Result<()> {
         if on != self.mouse {
             if on {
+                self.mouse = true;
                 execute!(io::stdout(), EnableMouseCapture)?;
             } else {
                 execute!(io::stdout(), DisableMouseCapture)?;
+                self.mouse = false;
             }
-            self.mouse = on;
         }
         Ok(())
     }

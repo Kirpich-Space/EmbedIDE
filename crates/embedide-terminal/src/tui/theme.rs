@@ -59,17 +59,49 @@ impl From<Role> for Paint {
 
 type Rgb = (u8, u8, u8);
 
+/// Surface background role for crisp visual hierarchy (Carbon Max / Bone Max).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Surface {
+    /// Editor canvas (`surface-0`).
+    #[default]
+    Default,
+    /// Side panels, explorer, tab bar (`surface-1`).
+    Panel,
+    /// Popups, active tab, status bars (`surface-2`).
+    Raised,
+    /// Selected text / highlighted rows (`selection`).
+    Selection,
+    /// Primary brand accent fill (`brand-fill`: `#C8562A` / `#B84A20`).
+    Brand,
+    /// Subtle active cursor line tint.
+    ActiveLine,
+}
+
 /// Brand tokens of one theme.
 #[derive(Debug)]
 pub struct Tokens {
     /// `surface-0`: editor and window background.
     pub surface: Rgb,
-    /// `surface-2`: bars, titles, selections, popups.
+    /// `surface-1`: side panels, explorer, tab strip.
+    pub surface_panel: Rgb,
+    /// `surface-2`: bars, titles, popups, active tab.
     pub raised: Rgb,
+    /// `line`: subtle panel dividers.
+    pub line: Rgb,
+    /// `line-strong`: focus borders and controls.
+    pub line_strong: Rgb,
     /// `ink`: primary text.
     pub ink: Rgb,
     /// `ink-muted`: secondary text.
     pub muted: Rgb,
+    /// `brand`: canonical `#C8562A` / `#B84A20` accent fill.
+    pub brand: Rgb,
+    /// `on-brand`: text drawn on `brand`.
+    pub on_brand: Rgb,
+    /// `selection`: tinted selection background.
+    pub selection: Rgb,
+    /// Subtle active cursor line tint.
+    pub active_line: Rgb,
     /// `brand-text`: rust for text.
     pub accent: Rgb,
     /// `signal-ok`.
@@ -90,53 +122,67 @@ pub struct Tokens {
 /// construct is distinct in both truecolor and 16-color TTYs; red is reserved
 /// exclusively for [`Role::Error`].
 pub const CARBON: Tokens = Tokens {
-    surface: (0x0b, 0x0b, 0x0c),
-    raised: (0x1c, 0x1c, 0x20),
-    ink: (0xf4, 0xf1, 0xec),
-    muted: (0xa8, 0xa6, 0xa2),
+    surface: (0x00, 0x00, 0x00),
+    surface_panel: (0x0a, 0x0a, 0x0c),
+    raised: (0x16, 0x16, 0x1a),
+    line: (0x2e, 0x2e, 0x36),
+    line_strong: (0x8e, 0x8e, 0x9e),
+    ink: (0xff, 0xff, 0xff),
+    muted: (0xb8, 0xb8, 0xc2),
+    brand: (0xc8, 0x56, 0x2a),
+    on_brand: (0x00, 0x00, 0x00),
+    selection: (0x2b, 0x18, 0x10),
+    active_line: (0x10, 0x10, 0x14),
     accent: (0xe0, 0x70, 0x3f),
-    success: (0x5d, 0xb5, 0x7a),
-    warning: (0xe5, 0xae, 0x45),
-    error: (0xf2, 0x64, 0x5f),
-    ai: (0x86, 0xb9, 0xcc),
+    success: (0x00, 0xff, 0x85),
+    warning: (0xff, 0xd0, 0x00),
+    error: (0xff, 0x2a, 0x3c),
+    ai: (0x00, 0xe5, 0xff),
     syntax: [
-        (0x82, 0xaa, 0xff), // keyword: periwinkle blue (never red)
-        (0x5f, 0xc2, 0xb0), // type: teal
-        (0xe5, 0xc0, 0x7b), // function: warm gold
-        (0x89, 0xc7, 0x7d), // string: sage green
-        (0xd8, 0xa6, 0x57), // number: soft amber
-        (0x88, 0x8e, 0x9a), // comment: slate grey
-        (0xc7, 0x92, 0xea), // constant: soft lavender
-        (0xb0, 0xb4, 0xbc), // operator: light slate
-        (0x66, 0xc2, 0xe0), // preprocessor: cyan-blue
-        (0xf4, 0xf1, 0xec), // variable: warm bone ink
-        (0xf0, 0xc6, 0x74), // branch: bright gold (distinct from keyword)
+        (0x52, 0x9d, 0xff), // keyword: electric blue (never red)
+        (0x00, 0xe5, 0xff), // type: electric cyan
+        (0xff, 0xd0, 0x00), // function: high-voltage gold
+        (0x00, 0xff, 0x85), // string: electric emerald
+        (0xff, 0xc4, 0x20), // number: vivid amber
+        (0x90, 0x90, 0xa0), // comment: crisp slate (>=5.5:1)
+        (0xdf, 0x7b, 0xff), // constant: bright violet
+        (0xe2, 0xe2, 0xec), // operator: crisp silver-white
+        (0x00, 0xf0, 0xff), // preprocessor: hyper cyan
+        (0xff, 0xff, 0xff), // variable: pure white (21:1)
+        (0xff, 0xe0, 0x47), // branch: blazing yellow (distinct from keyword)
     ],
 };
 
-/// Bone, the light theme.
+/// Bone, the light theme (max contrast).
 pub const BONE: Tokens = Tokens {
-    surface: (0xf4, 0xf1, 0xec),
-    raised: (0xea, 0xe5, 0xdc),
-    ink: (0x0b, 0x0b, 0x0c),
-    muted: (0x5c, 0x5a, 0x55),
+    surface: (0xff, 0xff, 0xff),
+    surface_panel: (0xf4, 0xf4, 0xf6),
+    raised: (0xe4, 0xe4, 0xe8),
+    line: (0xc8, 0xc8, 0xd0),
+    line_strong: (0x52, 0x52, 0x5b),
+    ink: (0x00, 0x00, 0x00),
+    muted: (0x3f, 0x3f, 0x46),
+    brand: (0xb8, 0x4a, 0x20),
+    on_brand: (0xff, 0xff, 0xff),
+    selection: (0xf3, 0xdc, 0xcb),
+    active_line: (0xef, 0xef, 0xf3),
     accent: (0xa3, 0x40, 0x1a),
-    success: (0x27, 0x6b, 0x3e),
-    warning: (0x7e, 0x55, 0x00),
-    error: (0xb8, 0x30, 0x2c),
-    ai: (0x2c, 0x6a, 0x80),
+    success: (0x00, 0x6b, 0x37),
+    warning: (0x7a, 0x4f, 0x00),
+    error: (0xc8, 0x00, 0x1a),
+    ai: (0x00, 0x60, 0x7a),
     syntax: [
-        (0x1f, 0x4e, 0xa8), // keyword: cobalt blue (never red)
-        (0x0e, 0x6b, 0x63), // type: deep teal
-        (0x7a, 0x4b, 0x00), // function: bronze
-        (0x2a, 0x6b, 0x2f), // string: forest green
-        (0x6b, 0x47, 0x00), // number: dark amber
-        (0x5a, 0x5e, 0x66), // comment: slate grey
-        (0x6c, 0x2d, 0x8f), // constant: deep purple
-        (0x4c, 0x50, 0x58), // operator: dark slate
-        (0x1a, 0x60, 0x7a), // preprocessor: deep cyan
-        (0x0b, 0x0b, 0x0c), // variable: carbon ink
-        (0x85, 0x4a, 0x00), // branch: deep gold-brown
+        (0x00, 0x44, 0xcc), // keyword: vivid cobalt (never red)
+        (0x00, 0x60, 0x7a), // type: deep cyan
+        (0x7a, 0x47, 0x00), // function: deep bronze
+        (0x00, 0x6b, 0x37), // string: deep emerald
+        (0x7a, 0x4f, 0x00), // number: dark amber (matches Desige/embedide-palette.json)
+        (0x4a, 0x4a, 0x54), // comment: high-contrast slate
+        (0x6e, 0x00, 0xb8), // constant: vivid royal purple
+        (0x27, 0x27, 0x2a), // operator: near-black slate
+        (0x00, 0x5a, 0x70), // preprocessor: deep ocean cyan
+        (0x00, 0x00, 0x00), // variable: pure black (21:1)
+        (0x82, 0x43, 0x00), // branch: deep gold-brown
     ],
 };
 
@@ -309,6 +355,38 @@ pub fn run_colors(theme: Theme, selected: bool, colors256: bool) -> ((Color, Col
     (colors, chrome)
 }
 
+/// Foreground/background of a run with an explicit [`Surface`].
+/// Returns `((fg, bg), used_chrome_bg)`.
+pub fn surface_colors(
+    theme: Theme,
+    surface: Surface,
+    selected: bool,
+    has_256: bool,
+) -> ((Color, Color), bool) {
+    if surface == Surface::Default {
+        return run_colors(theme, selected, has_256);
+    }
+    if theme == Theme::Mono || !has_256 {
+        let reverse = selected
+            || matches!(
+                surface,
+                Surface::Raised | Surface::Brand | Surface::Selection
+            );
+        return ((Color::Reset, Color::Reset), !reverse);
+    }
+    let t = tokens(theme);
+    let c = |(r, g, b): Rgb| rgb(r, g, b);
+    let colors = match surface {
+        Surface::Default => unreachable!(),
+        Surface::Panel => (c(t.ink), c(t.surface_panel)),
+        Surface::Raised => (c(t.ink), c(t.raised)),
+        Surface::Selection => (c(t.ink), c(t.selection)),
+        Surface::Brand => (c(t.on_brand), c(t.brand)),
+        Surface::ActiveLine => (c(t.ink), c(t.active_line)),
+    };
+    (colors, true)
+}
+
 /// A brand colour: truecolor where the terminal has it, the nearest
 /// xterm-256 colour otherwise.
 pub fn rgb(r: u8, g: u8, b: u8) -> Color {
@@ -427,6 +505,21 @@ mod tests {
                 }
             }
             assert!(contrast(t.ink, t.raised) >= 7.0, "{theme:?} bar text");
+            assert!(
+                contrast(t.on_brand, t.brand) >= 4.5,
+                "{theme:?} on_brand on brand: {:.2}:1",
+                contrast(t.on_brand, t.brand)
+            );
+            assert!(
+                contrast(t.ink, t.selection) >= 7.0,
+                "{theme:?} ink on selection: {:.2}:1",
+                contrast(t.ink, t.selection)
+            );
+            assert!(
+                contrast(t.ink, t.active_line) >= 12.0,
+                "{theme:?} ink on active_line: {:.2}:1",
+                contrast(t.ink, t.active_line)
+            );
         }
     }
 
@@ -448,15 +541,15 @@ mod tests {
 
     #[test]
     fn brand_tokens_degrade_to_the_nearest_256_colour() {
-        // Carbon bar and Bone text: dark and light greys of the xterm ramp.
-        assert_eq!(ansi256(0x1c, 0x1c, 0x20), 234);
-        assert_eq!(ansi256(0xf4, 0xf1, 0xec), 255);
-        // Rust accent lands in the orange part of the cube, not on grey.
+        // Carbon Max bar and pure white text: dark and light ends of the xterm ramp.
+        assert_eq!(ansi256(0x16, 0x16, 0x1a), 233);
+        assert_eq!(ansi256(0xff, 0xff, 0xff), 231);
+        // Signature EmbedIDE orange accent lands in the orange part of the cube, not on grey.
         let rust = ansi256(0xe0, 0x70, 0x3f);
         assert!((16..232).contains(&rust), "{rust}");
         assert_eq!(rust, 16 + 36 * 4 + 6 + 1);
-        // …and stays apart from the error red (255,95,95) there.
-        assert_ne!(rust, ansi256(0xf2, 0x64, 0x5f));
+        // …and stays apart from the error red there.
+        assert_ne!(rust, ansi256(0xff, 0x2a, 0x3c));
     }
 
     #[test]
@@ -468,7 +561,7 @@ mod tests {
             ((Color::Reset, Color::Reset), false)
         );
         let ((fg, bg), chrome) = run_colors(Theme::Dark, true, true);
-        assert!(chrome && fg == rgb(0xf4, 0xf1, 0xec) && bg == rgb(0x1c, 0x1c, 0x20));
+        assert!(chrome && fg == rgb(0xff, 0xff, 0xff) && bg == rgb(0x16, 0x16, 0x1a));
         // Without 256 colours, and in mono, bars stay inverse video.
         assert!(!run_colors(Theme::Dark, true, false).1);
         assert!(!run_colors(Theme::Mono, true, true).1);

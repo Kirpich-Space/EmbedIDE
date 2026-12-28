@@ -13,7 +13,7 @@ pub mod templates;
 
 pub use config::{config_dir, ConfigFile, EditorConfig, UserConfig};
 pub use launch::{resolve_launch, Launch, LaunchFile};
-pub use manifest::{BuildKind, Manifest, Profile, MANIFEST_FILE};
+pub use manifest::{BuildKind, Manifest, Profile, WorkflowTask, MANIFEST_FILE};
 
 use std::fmt;
 

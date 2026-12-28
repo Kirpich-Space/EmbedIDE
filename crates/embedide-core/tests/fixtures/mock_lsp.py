@@ -49,6 +49,8 @@ def items(request):
         "isIncomplete": False,
         "items": [
             {"label": "println!", "kind": 3, "detail": "macro", "sortText": "1",
+             "documentation": {"kind": "markdown", "value": "Print formatted line."},
+             "preselect": True,
              "textEdit": {"range": {"start": start, "end": pos}, "newText": "println!($0)"},
              "insertTextFormat": 2},
             {"label": "print_ж", "kind": 6, "detail": "u32 at %d:%d" % (pos["line"], pos["character"]),
@@ -70,12 +72,21 @@ while True:
         encoding = "utf-16" if mode == "utf16" else encodings[0]
         write({"jsonrpc": "2.0", "id": message["id"], "result": {"capabilities": {
             "positionEncoding": encoding,
-            "completionProvider": {"triggerCharacters": [".", ":"]}}}})
-        # A server request and a notification the client must cope with.
+            "completionProvider": {"triggerCharacters": [".", ":"]},
+            "definitionProvider": True,
+            "hoverProvider": True,
+            "referencesProvider": True,
+            "renameProvider": True,
+            "signatureHelpProvider": {"triggerCharacters": ["(", ","]}}}})
+        # Server requests and notifications the client must cope with.
         write({"jsonrpc": "2.0", "id": "cfg-1", "method": "workspace/configuration",
                "params": {"items": [{"section": "x"}, {"section": "y"}]}})
+        write({"jsonrpc": "2.0", "id": "edit-1", "method": "workspace/applyEdit",
+               "params": {"edit": {}}})
         write({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
-               "params": {"uri": "file:///x", "diagnostics": []}})
+               "params": {"uri": "file:///x", "diagnostics": [
+                   {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                    "severity": 2, "message": "startup warning"}]}})
     elif method == "initialized":
         if mode == "crash":
             sys.exit(3)
@@ -90,6 +101,40 @@ while True:
         if held is not None:
             write({"jsonrpc": "2.0", "id": held["id"], "result": items(held)})
             held = None
+    elif method == "textDocument/definition":
+        uri = message["params"]["textDocument"]["uri"]
+        write({"jsonrpc": "2.0", "id": message["id"], "result": [
+            {"targetUri": uri,
+             "targetSelectionRange": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 7}},
+             "targetRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 10}}}
+        ]})
+    elif method == "textDocument/hover":
+        write({"jsonrpc": "2.0", "id": message["id"], "result": {
+            "contents": {"kind": "markdown", "value": "fn main() -> ()"}
+        }})
+    elif method == "textDocument/references":
+        uri = message["params"]["textDocument"]["uri"]
+        write({"jsonrpc": "2.0", "id": message["id"], "result": [
+            {"uri": uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}}},
+            {"uri": uri, "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 8}}},
+        ]})
+    elif method == "textDocument/rename":
+        uri = message["params"]["textDocument"]["uri"]
+        new_name = message["params"]["newName"]
+        write({"jsonrpc": "2.0", "id": message["id"], "result": {
+            "documentChanges": [{
+                "textDocument": {"uri": uri, "version": 1},
+                "edits": [{"range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 7}},
+                           "newText": new_name}]
+            }]
+        }})
+    elif method == "textDocument/signatureHelp":
+        write({"jsonrpc": "2.0", "id": message["id"], "result": {
+            "activeSignature": 0,
+            "activeParameter": 1,
+            "signatures": [{"label": "add(a: i32, b: i32) -> i32",
+                            "documentation": "Sum two integers."}]
+        }})
     elif method == "shutdown":
         write({"jsonrpc": "2.0", "id": message["id"], "result": None})
     elif method == "exit":

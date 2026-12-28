@@ -269,7 +269,11 @@ impl Default for AiConfig {
     }
 }
 
-/// `[editor]`: live syntax diagnostics and auto-save behavior.
+fn default_true() -> bool {
+    true
+}
+
+/// `[editor]`: live syntax diagnostics, auto-save, and display behavior.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct EditorConfig {
@@ -283,6 +287,12 @@ pub struct EditorConfig {
     pub auto_save_delay_ms: u64,
     /// Automatically save modified text buffers before starting a build (`F5` / `:build`).
     pub auto_save_on_build: bool,
+    /// Show relative line numbers in the editor gutter.
+    #[serde(default)]
+    pub relative_line_numbers: bool,
+    /// Automatically insert matching closing delimiters while typing.
+    #[serde(default = "default_true")]
+    pub auto_pairs: bool,
 }
 
 impl Default for EditorConfig {
@@ -293,6 +303,8 @@ impl Default for EditorConfig {
             auto_save: false,
             auto_save_delay_ms: 1000,
             auto_save_on_build: true,
+            relative_line_numbers: false,
+            auto_pairs: true,
         }
     }
 }
@@ -307,6 +319,9 @@ pub struct UserConfig {
     pub ai: AiConfig,
     /// `[editor]`
     pub editor: EditorConfig,
+    /// `[keys]`: global user keybindings.
+    #[serde(default)]
+    pub keys: BTreeMap<String, String>,
 }
 
 impl UserConfig {
@@ -625,10 +640,15 @@ mod tests {
         assert!(!defaults.editor.auto_save);
         assert_eq!(defaults.editor.auto_save_delay_ms, 1000);
         assert!(defaults.editor.auto_save_on_build);
+        assert!(!defaults.editor.relative_line_numbers);
+        assert!(defaults.editor.auto_pairs);
+        assert!(defaults.keys.is_empty());
 
         let custom = UserConfig::parse(
             "[editor]\nlive_diagnostics = false\nlive_diagnostics_delay_ms = 600\n\
-             auto_save = true\nauto_save_delay_ms = 1500\nauto_save_on_build = false\n",
+             auto_save = true\nauto_save_delay_ms = 1500\nauto_save_on_build = false\n\
+             relative_line_numbers = true\nauto_pairs = false\n\
+             [keys]\nbuild = \"F12\"\n",
         )
         .unwrap();
         assert!(!custom.editor.live_diagnostics);
@@ -636,6 +656,9 @@ mod tests {
         assert!(custom.editor.auto_save);
         assert_eq!(custom.editor.auto_save_delay_ms, 1500);
         assert!(!custom.editor.auto_save_on_build);
+        assert!(custom.editor.relative_line_numbers);
+        assert!(!custom.editor.auto_pairs);
+        assert_eq!(custom.keys.get("build").map(String::as_str), Some("F12"));
 
         assert!(UserConfig::parse("[editor]\nlive_diagnostics_delay_ms = 50\n").is_err());
         assert!(UserConfig::parse("[editor]\nauto_save_delay_ms = 100\n").is_err());

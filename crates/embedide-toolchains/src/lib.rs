@@ -657,13 +657,27 @@ fn looks_like_triple(s: &str) -> bool {
 
 /// Whether a target triple names this host (architecture and OS family).
 pub fn is_host_triple(triple: &str) -> bool {
+    is_host_triple_for(triple, env::consts::ARCH, env::consts::OS)
+}
+
+fn is_host_triple_for(triple: &str, arch: &str, os: &str) -> bool {
     let t = triple.to_ascii_lowercase();
-    let arch_ok = match env::consts::ARCH {
+    let arch_ok = match arch {
         "x86_64" => t.starts_with("x86_64") || t.starts_with("amd64"),
         "aarch64" => t.starts_with("aarch64") || t.starts_with("arm64"),
+        "x86" => {
+            t.starts_with("i386")
+                || t.starts_with("i486")
+                || t.starts_with("i586")
+                || t.starts_with("i686")
+        }
         other => t.starts_with(other),
     };
-    let os_ok = t.contains(env::consts::OS);
+    let os_ok = if os == "hurd" {
+        t.contains("hurd") || (t.ends_with("-gnu") && !t.contains("-linux-"))
+    } else {
+        t.contains(os)
+    };
     arch_ok && os_ok
 }
 
@@ -678,11 +692,13 @@ pub struct Recommendation {
     pub note: &'static str,
 }
 
-/// Detect the host package manager family: `pkg` on FreeBSD, otherwise from
-/// /etc/os-release (Linux).
+/// Detect the host package manager family: `pkg` on FreeBSD, `pkgin` on NetBSD,
+/// `pkg_add` on OpenBSD, otherwise from `/etc/os-release` (Linux).
 pub fn package_family() -> &'static str {
     match env::consts::OS {
         "freebsd" => "pkg",
+        "netbsd" => "pkgin",
+        "openbsd" => "pkg_add",
         _ => {
             let osr = std::fs::read_to_string("/etc/os-release")
                 .unwrap_or_default()
@@ -700,6 +716,8 @@ pub fn package_family() -> &'static str {
                 "dnf"
             } else if ids.contains("void") {
                 "xbps"
+            } else if ids.contains("chimera") || ids.contains("alpine") {
+                "apk"
             } else {
                 "unknown"
             }
@@ -707,111 +725,230 @@ pub fn package_family() -> &'static str {
     }
 }
 
+/// Query installed `rustup` targets (returns an empty list if `rustup` is absent).
+pub fn rustup_targets() -> Vec<String> {
+    let Ok(out) = run_capture(
+        Path::new("rustup"),
+        &[],
+        &["target", "list", "--installed"],
+        Duration::from_secs(2),
+    ) else {
+        return Vec::new();
+    };
+    out.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Installation suggestions for a language (text only, never executed).
 pub fn recommend(language: Language, family: &str) -> Vec<Recommendation> {
-    let pkg = |kind: &'static str,
-               pacman: &str,
-               apt: &str,
-               dnf: &str,
-               freebsd: &str,
-               note: &'static str| {
+    struct Pkgs {
+        kind: &'static str,
+        pacman: &'static str,
+        apt: &'static str,
+        dnf: &'static str,
+        xbps: &'static str,
+        apk: &'static str,
+        pkg: &'static str,
+        pkgin: &'static str,
+        pkg_add: &'static str,
+        note: &'static str,
+    }
+    let rec = |p: Pkgs| {
         let command = match family {
-            "pacman" if !pacman.is_empty() => Some(format!("sudo pacman -S {pacman}")),
-            "apt" if !apt.is_empty() => Some(format!("sudo apt install {apt}")),
-            "dnf" if !dnf.is_empty() => Some(format!("sudo dnf install {dnf}")),
-            "pkg" if !freebsd.is_empty() => Some(format!("sudo pkg install {freebsd}")),
+            "pacman" if !p.pacman.is_empty() => Some(format!("sudo pacman -S {}", p.pacman)),
+            "apt" if !p.apt.is_empty() => Some(format!("sudo apt install {}", p.apt)),
+            "dnf" if !p.dnf.is_empty() => Some(format!("sudo dnf install {}", p.dnf)),
+            "xbps" if !p.xbps.is_empty() => Some(format!("sudo xbps-install -S {}", p.xbps)),
+            "apk" if !p.apk.is_empty() => Some(format!("doas apk add {}", p.apk)),
+            "pkg" if !p.pkg.is_empty() => Some(format!("sudo pkg install {}", p.pkg)),
+            "pkgin" if !p.pkgin.is_empty() => Some(format!("sudo pkgin install {}", p.pkgin)),
+            "pkg_add" if !p.pkg_add.is_empty() => Some(format!("doas pkg_add {}", p.pkg_add)),
             _ => None,
         };
         Recommendation {
-            kind,
+            kind: p.kind,
             command,
-            note,
+            note: p.note,
         }
     };
     match language {
         Language::C | Language::Asm => vec![
-            pkg("gcc", "gcc", "gcc", "gcc", "gcc", "GNU C compiler"),
-            pkg(
-                "clang",
-                "clang",
-                "clang",
-                "clang",
-                "llvm",
-                "LLVM C compiler",
-            ),
-            pkg(
-                "zig-cc",
-                "zig",
-                "",
-                "zig",
-                "zig",
-                "Zig's bundled Clang (zig cc); see ziglang.org/download",
-            ),
-            pkg(
-                "arm-none-eabi-gcc",
-                "arm-none-eabi-gcc arm-none-eabi-newlib",
-                "gcc-arm-none-eabi",
-                "arm-none-eabi-gcc-cs",
-                "arm-none-eabi-gcc",
-                "Arm Cortex-M cross compiler",
-            ),
-            pkg(
-                "nasm",
-                "nasm",
-                "nasm",
-                "nasm",
-                "nasm",
-                "Netwide Assembler (x86)",
-            ),
+            rec(Pkgs {
+                kind: "gcc",
+                pacman: "gcc",
+                apt: "gcc",
+                dnf: "gcc",
+                xbps: "gcc",
+                apk: "gcc",
+                pkg: "gcc",
+                pkgin: "",
+                pkg_add: "",
+                note: "GNU C compiler",
+            }),
+            rec(Pkgs {
+                kind: "clang",
+                pacman: "clang",
+                apt: "clang",
+                dnf: "clang",
+                xbps: "clang",
+                apk: "clang",
+                pkg: "llvm",
+                pkgin: "clang",
+                pkg_add: "",
+                note: "LLVM C compiler",
+            }),
+            rec(Pkgs {
+                kind: "zig-cc",
+                pacman: "zig",
+                apt: "",
+                dnf: "zig",
+                xbps: "zig",
+                apk: "zig",
+                pkg: "zig",
+                pkgin: "zig",
+                pkg_add: "zig",
+                note: "Zig's bundled Clang (zig cc); see ziglang.org/download",
+            }),
+            rec(Pkgs {
+                kind: "arm-none-eabi-gcc",
+                pacman: "arm-none-eabi-gcc arm-none-eabi-newlib",
+                apt: "gcc-arm-none-eabi",
+                dnf: "arm-none-eabi-gcc-cs",
+                xbps: "cross-arm-none-eabi-gcc",
+                apk: "gcc-arm-none-eabi",
+                pkg: "arm-none-eabi-gcc",
+                pkgin: "cross-arm-none-eabi-gcc",
+                pkg_add: "arm-none-eabi-gcc",
+                note: "Arm Cortex-M cross compiler",
+            }),
+            rec(Pkgs {
+                kind: "nasm",
+                pacman: "nasm",
+                apt: "nasm",
+                dnf: "nasm",
+                xbps: "nasm",
+                apk: "nasm",
+                pkg: "nasm",
+                pkgin: "nasm",
+                pkg_add: "nasm",
+                note: "Netwide Assembler (x86)",
+            }),
         ],
         Language::Cpp => vec![
-            pkg("g++", "gcc", "g++", "gcc-c++", "gcc", "GNU C++ compiler"),
-            pkg(
-                "clang++",
-                "clang",
-                "clang",
-                "clang",
-                "llvm",
-                "LLVM C++ compiler",
-            ),
-            pkg("zig-c++", "zig", "", "zig", "zig", "zig c++"),
+            rec(Pkgs {
+                kind: "g++",
+                pacman: "gcc",
+                apt: "g++",
+                dnf: "gcc-c++",
+                xbps: "gcc",
+                apk: "g++",
+                pkg: "gcc",
+                pkgin: "",
+                pkg_add: "",
+                note: "GNU C++ compiler",
+            }),
+            rec(Pkgs {
+                kind: "clang++",
+                pacman: "clang",
+                apt: "clang",
+                dnf: "clang",
+                xbps: "clang",
+                apk: "clang",
+                pkg: "llvm",
+                pkgin: "clang",
+                pkg_add: "",
+                note: "LLVM C++ compiler",
+            }),
+            rec(Pkgs {
+                kind: "zig-c++",
+                pacman: "zig",
+                apt: "",
+                dnf: "zig",
+                xbps: "zig",
+                apk: "zig",
+                pkg: "zig",
+                pkgin: "zig",
+                pkg_add: "zig",
+                note: "zig c++",
+            }),
         ],
-        Language::Rust => vec![pkg(
-            "rustc",
-            "rustup",
-            "",
-            "rustup",
-            "rustup",
-            "Rust via rustup (rustup.rs); add embedded targets with `rustup target add`",
-        )],
-        Language::Zig => vec![pkg("zig", "zig", "", "zig", "zig", "ziglang.org/download")],
+        Language::Rust => vec![rec(Pkgs {
+            kind: "rustc",
+            pacman: "rustup",
+            apt: "",
+            dnf: "rustup",
+            xbps: "rustup",
+            apk: "rustup",
+            pkg: "rustup",
+            pkgin: "rust",
+            pkg_add: "rust",
+            note: "Rust via rustup (rustup.rs); add embedded targets with `rustup target add`",
+        })],
+        Language::Zig => vec![rec(Pkgs {
+            kind: "zig",
+            pacman: "zig",
+            apt: "",
+            dnf: "zig",
+            xbps: "zig",
+            apk: "zig",
+            pkg: "zig",
+            pkgin: "zig",
+            pkg_add: "zig",
+            note: "ziglang.org/download",
+        })],
         Language::Fortran => vec![
-            pkg(
-                "gfortran",
-                "gcc-fortran",
-                "gfortran",
-                "gcc-gfortran",
-                "gcc",
-                "GNU Fortran",
-            ),
-            pkg("flang", "flang", "flang", "flang", "", "LLVM Flang"),
-            pkg(
-                "lfortran",
-                "",
-                "",
-                "",
-                "lfortran",
-                "LFortran (lfortran.org)",
-            ),
+            rec(Pkgs {
+                kind: "gfortran",
+                pacman: "gcc-fortran",
+                apt: "gfortran",
+                dnf: "gcc-gfortran",
+                xbps: "gcc-fortran",
+                apk: "gfortran",
+                pkg: "gcc",
+                pkgin: "",
+                pkg_add: "",
+                note: "GNU Fortran",
+            }),
+            rec(Pkgs {
+                kind: "flang",
+                pacman: "flang",
+                apt: "flang",
+                dnf: "flang",
+                xbps: "",
+                apk: "",
+                pkg: "",
+                pkgin: "",
+                pkg_add: "",
+                note: "LLVM Flang",
+            }),
+            rec(Pkgs {
+                kind: "lfortran",
+                pacman: "",
+                apt: "",
+                dnf: "",
+                xbps: "",
+                apk: "",
+                pkg: "lfortran",
+                pkgin: "",
+                pkg_add: "",
+                note: "LFortran (lfortran.org)",
+            }),
         ],
-        Language::R => vec![pkg(
-            "rscript",
-            "r",
-            "r-base",
-            "R-core",
-            "R",
-            "R statistical computing environment (Rscript / R); install.packages('languageserver') for LSP",
-        )],
+        Language::R => vec![rec(Pkgs {
+            kind: "rscript",
+            pacman: "r",
+            apt: "r-base",
+            dnf: "R-core",
+            xbps: "R",
+            apk: "R",
+            pkg: "R",
+            pkgin: "R",
+            pkg_add: "R",
+            note: "R statistical computing environment (Rscript / R); install.packages('languageserver') for LSP",
+        })],
     }
 }
 
@@ -856,6 +993,67 @@ mod tests {
             assert!(is_host_triple("x86_64-pc-linux-gnu"));
             assert!(is_host_triple("x86_64-linux-gnu"));
         }
+        assert!(is_host_triple_for("x86_64-gnu", "x86_64", "hurd"));
+        assert!(is_host_triple_for("x86_64-pc-gnu", "x86_64", "hurd"));
+        assert!(is_host_triple_for(
+            "x86_64-unknown-hurd-gnu",
+            "x86_64",
+            "hurd"
+        ));
+        assert!(is_host_triple_for("i686-gnu", "x86", "hurd"));
+        assert!(is_host_triple_for("i586-gnu", "x86", "hurd"));
+        assert!(!is_host_triple_for("x86_64-linux-gnu", "x86_64", "hurd"));
+        assert!(!is_host_triple_for("i686-linux-gnu", "x86", "hurd"));
+        assert!(!is_host_triple_for("i686-gnu", "x86_64", "hurd"));
+        assert!(!is_host_triple_for("arm-none-eabi", "x86_64", "hurd"));
+    }
+
+    #[test]
+    fn per_family_recommendations_avoid_freebsd_only_names() {
+        let find = |lang, fam, kind| {
+            recommend(lang, fam)
+                .into_iter()
+                .find(|r| r.kind == kind)
+                .and_then(|r| r.command)
+        };
+        assert_eq!(
+            find(Language::C, "xbps", "arm-none-eabi-gcc").as_deref(),
+            Some("sudo xbps-install -S cross-arm-none-eabi-gcc")
+        );
+        assert_eq!(
+            find(Language::C, "xbps", "clang").as_deref(),
+            Some("sudo xbps-install -S clang")
+        );
+        assert_eq!(
+            find(Language::Fortran, "xbps", "gfortran").as_deref(),
+            Some("sudo xbps-install -S gcc-fortran")
+        );
+        assert_eq!(
+            find(Language::C, "apk", "arm-none-eabi-gcc").as_deref(),
+            Some("doas apk add gcc-arm-none-eabi")
+        );
+        assert_eq!(
+            find(Language::C, "apk", "clang").as_deref(),
+            Some("doas apk add clang")
+        );
+        assert_eq!(
+            find(Language::Fortran, "apk", "gfortran").as_deref(),
+            Some("doas apk add gfortran")
+        );
+        assert_eq!(
+            find(Language::C, "pkgin", "arm-none-eabi-gcc").as_deref(),
+            Some("sudo pkgin install cross-arm-none-eabi-gcc")
+        );
+        assert_eq!(
+            find(Language::C, "pkgin", "clang").as_deref(),
+            Some("sudo pkgin install clang")
+        );
+        assert_eq!(find(Language::C, "pkgin", "gcc"), None);
+        assert_eq!(find(Language::C, "pkg_add", "clang"), None);
+        assert_eq!(
+            find(Language::C, "pkg_add", "arm-none-eabi-gcc").as_deref(),
+            Some("doas pkg_add arm-none-eabi-gcc")
+        );
     }
 
     #[test]

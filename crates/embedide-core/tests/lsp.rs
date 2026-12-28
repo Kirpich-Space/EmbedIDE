@@ -370,3 +370,121 @@ fn completion_results_of_every_shape_parse() {
     );
     assert!(lsp::parse_completion(&Value::Null).0.is_empty());
 }
+
+#[test]
+fn definition_hover_references_rename_signature_help_and_startup_diagnostics() {
+    let f = Fixture::new("nav");
+    let path = f.dir.join("main.rs");
+    let mut client = Client::start("rust", &f.server("normal"), &f.dir).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut initial_events = Vec::new();
+    while !initial_events.contains(&Event::Ready) {
+        initial_events.extend(client.poll());
+        assert!(Instant::now() < deadline, "timed out waiting for Ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let diag = initial_events
+        .into_iter()
+        .find(|e| matches!(e, Event::Diagnostics { .. }))
+        .unwrap_or_else(|| wait(&mut client, |e| matches!(e, Event::Diagnostics { .. })));
+    let doc = editor(&path, "fn main() {\n    add(1, 2);\n}\n", 18);
+
+    // Buffered startup diagnostic emitted once Ready.
+    let Event::Diagnostics {
+        path: dpath,
+        items: ditems,
+    } = diag
+    else {
+        unreachable!()
+    };
+    assert_eq!(dpath, PathBuf::from("/x"));
+    assert_eq!(ditems[0].message, "startup warning");
+
+    // Completion carries raw_insert, is_snippet, documentation, preselect.
+    let cid = client.complete(&path, "rust", doc.state(), None).unwrap();
+    let Event::Completion { request, items, .. } =
+        wait(&mut client, |e| matches!(e, Event::Completion { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(request, cid);
+    assert!(items[0].is_snippet);
+    assert_eq!(items[0].raw_insert, "println!($0)");
+    assert!(items[0].preselect);
+    assert!(items[0].documentation.contains("formatted"));
+
+    // Definition (LocationLink), hover, references, rename (documentChanges), signatureHelp.
+    let def_id = client.definition(&path, "rust", doc.state()).unwrap();
+    let Event::Definition { request, locations } =
+        wait(&mut client, |e| matches!(e, Event::Definition { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(request, def_id);
+    assert_eq!(locations.len(), 1);
+    assert_eq!(locations[0].range, ((0, 3), (0, 7)));
+
+    let hov_id = client.hover(&path, "rust", doc.state()).unwrap();
+    let Event::Hover { request, contents } =
+        wait(&mut client, |e| matches!(e, Event::Hover { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(request, hov_id);
+    assert_eq!(contents, "fn main() -> ()");
+
+    let ref_id = client.references(&path, "rust", doc.state(), true).unwrap();
+    let Event::References { request, locations } =
+        wait(&mut client, |e| matches!(e, Event::References { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(request, ref_id);
+    assert_eq!(locations.len(), 2);
+
+    let ren_id = client.rename(&path, "rust", doc.state(), "entry").unwrap();
+    let Event::Rename {
+        request,
+        edit,
+        error,
+    } = wait(&mut client, |e| matches!(e, Event::Rename { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(request, ren_id);
+    assert!(error.is_none());
+    let edit = edit.unwrap();
+    assert_eq!(edit.changes[&path][0].new_text, "entry");
+
+    let sig_id = client.signature_help(&path, "rust", doc.state()).unwrap();
+    let Event::SignatureHelp {
+        request,
+        signatures,
+        active_signature,
+    } = wait(&mut client, |e| matches!(e, Event::SignatureHelp { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!((request, active_signature), (sig_id, 0));
+    assert_eq!(signatures[0].active_parameter, Some(1));
+    assert!(signatures[0].label.contains("add("));
+
+    // cancel_latest sends $/cancelRequest cleanly and defaults cover python/go.
+    let pending = client.complete(&path, "rust", doc.state(), None).unwrap();
+    client.cancel_latest();
+    drop(client);
+    let received = f.received();
+    let apply_reply = received.iter().find(|m| m["id"] == "edit-1").unwrap();
+    assert_eq!(
+        apply_reply["result"],
+        serde_json::json!({ "applied": false })
+    );
+    assert!(received
+        .iter()
+        .any(|m| m["method"] == "$/cancelRequest" && m["params"]["id"] == pending));
+    let config = CompletionConfig::default();
+    assert!(lsp::server_for("python", &config).is_some());
+    assert_eq!(lsp::server_for("go", &config).unwrap().command, "gopls");
+    assert_eq!(lsp::lsp_column_to_scalar("aжb", 3, true), 3);
+    assert_eq!(lsp::lsp_column_to_scalar("aжb", 2, false), 3);
+}

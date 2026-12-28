@@ -521,8 +521,48 @@ pub fn labels(text: &str, dialect: Dialect) -> Vec<Label> {
         end
     };
     let mut out = Vec::new();
+    let mut in_block_comment = false;
     for (index, line) in text.lines().enumerate() {
-        let code = line[..comment(line)].trim_start();
+        let mut stripped = String::with_capacity(line.len());
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut in_str: Option<u8> = None;
+        while i < bytes.len() {
+            if in_block_comment {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(q) = in_str {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if bytes[i] == q {
+                    in_str = None;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            if matches!(bytes[i], b'"' | b'\'') {
+                in_str = Some(bytes[i]);
+                i += 1;
+                continue;
+            }
+            let ch = line[i..].chars().next().unwrap_or(' ');
+            stripped.push(ch);
+            i += ch.len_utf8();
+        }
+        let code = stripped[..comment(&stripped)].trim_start();
         let Some(colon) = code.find(':') else {
             continue;
         };

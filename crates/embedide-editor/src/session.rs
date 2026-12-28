@@ -110,6 +110,43 @@ impl Editor {
         }
         self.state.save_as(path)
     }
+    /// Begin grouping subsequent edits into a single undo transaction.
+    pub fn begin_group(&mut self) {
+        self.state.begin_group();
+    }
+    /// Close the active undo transaction group.
+    pub fn finish_group(&mut self) {
+        self.state.finish_group();
+    }
+    /// Substitute `pattern` with `replacement` in the whole buffer or current line.
+    pub fn substitute(
+        &mut self,
+        pattern: &str,
+        replacement: &str,
+        global: bool,
+        all_lines: bool,
+    ) -> Result<usize, EditorError> {
+        if self.state.closed {
+            return Err(EditorError::Closed);
+        }
+        self.state
+            .substitute(pattern, replacement, global, all_lines)
+    }
+    /// Replace a validated range and place the cursor at `cursor_offset` without
+    /// breaking the active Insert undo group (used for snippet completion).
+    pub fn replace_keep_group(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        cursor_offset: usize,
+    ) -> Result<(), EditorError> {
+        if self.state.closed {
+            return Err(EditorError::Closed);
+        }
+        let cursor = cursor_offset.clamp(range.start, range.start.saturating_add(text.len()));
+        self.state
+            .replace(range, text, cursor, self.input.mode() == Mode::Insert)
+    }
     /// Replace a validated range through the same history portal used by Vim.
     pub fn replace(&mut self, range: Range<usize>, text: &str) -> Result<(), EditorError> {
         if self.state.closed {

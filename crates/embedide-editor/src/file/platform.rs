@@ -15,6 +15,13 @@ pub(super) fn create_temporary(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
+// For brand-new files (no prior metadata to preserve), let the OS apply the process umask.
+pub(super) fn create_temporary_default_mode(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    options.open(path)
+}
+
 pub(super) fn same_protection(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {

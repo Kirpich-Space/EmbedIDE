@@ -15,21 +15,47 @@ const MAX_WORDS: usize = 5000;
 /// Longest local word offered.
 const MAX_WORD_CHARS: usize = 64;
 
+/// Where a completion candidate originated (used to rank LSP above local/keyword fallback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum CandidateSource {
+    /// Language server semantic completion.
+    Lsp = 0,
+    /// Symbol from another project file or workspace index.
+    Project = 1,
+    /// Local identifier from the active buffer.
+    #[default]
+    Buffer = 2,
+    /// Built-in or LSP snippet.
+    Snippet = 3,
+    /// Language keyword / builtin catalog.
+    Keyword = 4,
+}
+
 /// One suggestion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     /// Text shown in the list.
     pub label: String,
-    /// Text inserted on acceptance (snippet syntax already removed).
+    /// Text inserted on acceptance (snippet syntax already removed unless `is_snippet`).
     pub insert: String,
     /// Symbol kind, e.g. `function`, `struct`, or `word` for local words.
     pub kind: String,
     /// Short extra information (type, signature), if any.
     pub detail: String,
+    /// Longer documentation shown in the preview panel, if any.
+    pub documentation: Option<String>,
+    /// Function/method signature preview, if any.
+    pub signature: Option<String>,
     /// Text matched against what was typed.
     pub filter: String,
     /// Server ranking key; ties keep server order.
     pub sort: String,
+    /// Origin tier for context ranking.
+    pub source: CandidateSource,
+    /// Whether `insert` contains snippet placeholders (`${1:name}`, `$0`).
+    pub is_snippet: bool,
+    /// Whether the server requested preselection.
+    pub preselect: bool,
     /// Document byte range the server asked to replace, if it gave one.
     pub range: Option<Range<usize>>,
 }
@@ -42,11 +68,76 @@ impl Candidate {
             insert: word.into(),
             kind: "word".into(),
             detail: String::new(),
+            documentation: None,
+            signature: None,
             filter: word.into(),
             sort: String::new(),
+            source: CandidateSource::Buffer,
+            is_snippet: false,
+            preselect: false,
             range: None,
         }
     }
+
+    /// Construct a semantic/project/keyword candidate with sensible defaults.
+    pub fn simple(
+        label: impl Into<String>,
+        kind: impl Into<String>,
+        detail: impl Into<String>,
+        source: CandidateSource,
+    ) -> Self {
+        let label = label.into();
+        Self {
+            insert: label.clone(),
+            filter: label.clone(),
+            label,
+            kind: kind.into(),
+            detail: detail.into(),
+            documentation: None,
+            signature: None,
+            sort: String::new(),
+            source,
+            is_snippet: false,
+            preselect: false,
+            range: None,
+        }
+    }
+}
+
+/// Compute the byte start offset to replace when accepting `candidate`, avoiding
+/// prefix duplication for candidates containing `@`, `::`, `.`, or spaces (e.g.
+/// `@import`, `std::vector`, `data.frame`, `end subroutine`).
+pub fn replacement_start(
+    buffer_before_cursor: &str,
+    cursor_byte: usize,
+    word_start_byte: usize,
+    candidate: &Candidate,
+) -> usize {
+    if let Some(range) = &candidate.range {
+        return range.start.min(cursor_byte);
+    }
+    let insert = candidate.insert.as_str();
+    let has_special = insert
+        .bytes()
+        .any(|b| matches!(b, b'@' | b':' | b'.' | b' ' | b'!'));
+    if !has_special {
+        return word_start_byte.min(cursor_byte);
+    }
+    let max_overlap = buffer_before_cursor.len().min(insert.len());
+    // Scan backwards from the longest matching prefix of `insert` that is a suffix of the line.
+    for len in (1..=max_overlap).rev() {
+        let start_in_line = buffer_before_cursor.len() - len;
+        if !buffer_before_cursor.is_char_boundary(start_in_line) || !insert.is_char_boundary(len) {
+            continue;
+        }
+        let suffix = &buffer_before_cursor[start_in_line..];
+        let prefix = &insert[..len];
+        if suffix.eq_ignore_ascii_case(prefix) {
+            let line_start_byte = cursor_byte.saturating_sub(buffer_before_cursor.len());
+            return (line_start_byte + start_in_line).min(word_start_byte);
+        }
+    }
+    word_start_byte.min(cursor_byte)
 }
 
 /// Characters that belong to identifiers (Unicode letters and digits, `_`).
@@ -160,14 +251,23 @@ pub fn language_candidates(language: Language) -> Vec<Candidate> {
     let make = |items: &[(&str, &str, &str)]| -> Vec<Candidate> {
         items
             .iter()
-            .map(|&(label, kind, detail)| Candidate {
-                label: label.into(),
-                insert: label.into(),
-                kind: kind.into(),
-                detail: detail.into(),
-                filter: label.into(),
-                sort: "2".into(),
-                range: None,
+            .map(|&(label, kind, detail)| {
+                let mut c = Candidate::simple(label, kind, detail, CandidateSource::Keyword);
+                c.sort = "2".into();
+                c
+            })
+            .collect()
+    };
+    let make_snip = |items: &[(&str, &str, &str, &str)]| -> Vec<Candidate> {
+        items
+            .iter()
+            .map(|&(label, insert, detail, doc)| {
+                let mut c = Candidate::simple(label, "snippet", detail, CandidateSource::Snippet);
+                c.insert = insert.into();
+                c.is_snippet = true;
+                c.documentation = Some(doc.into());
+                c.sort = "1".into();
+                c
             })
             .collect()
     };
@@ -258,6 +358,22 @@ pub fn language_candidates(language: Language) -> Vec<Candidate> {
             ("enum", "keyword", ""),
             ("typedef", "keyword", ""),
             ("sizeof", "keyword", ""),
+            ("if", "keyword", ""),
+            ("else", "keyword", ""),
+            ("for", "keyword", ""),
+            ("while", "keyword", ""),
+            ("do", "keyword", ""),
+            ("switch", "keyword", ""),
+            ("case", "keyword", ""),
+            ("default", "keyword", ""),
+            ("break", "keyword", ""),
+            ("continue", "keyword", ""),
+            ("return", "keyword", ""),
+            ("goto", "keyword", ""),
+            ("long", "type", ""),
+            ("short", "type", ""),
+            ("unsigned", "type", ""),
+            ("signed", "type", ""),
             ("return", "keyword", ""),
             ("switch", "keyword", ""),
             ("default", "keyword", ""),
@@ -648,28 +764,155 @@ pub fn language_candidates(language: Language) -> Vec<Candidate> {
             ("Map", "type", ""),
             ("Set", "type", ""),
         ]),
-        Language::Asm | Language::Toml | Language::Json | Language::Plain => Vec::new(),
+        Language::Go => {
+            let mut out = make(&[
+                ("func", "keyword", ""),
+                ("package", "keyword", ""),
+                ("import", "keyword", ""),
+                ("var", "keyword", ""),
+                ("const", "keyword", ""),
+                ("type", "keyword", ""),
+                ("struct", "keyword", ""),
+                ("interface", "keyword", ""),
+                ("map", "keyword", ""),
+                ("chan", "keyword", ""),
+                ("go", "keyword", ""),
+                ("defer", "keyword", ""),
+                ("select", "keyword", ""),
+                ("if", "keyword", ""),
+                ("else", "keyword", ""),
+                ("for", "keyword", ""),
+                ("range", "keyword", ""),
+                ("switch", "keyword", ""),
+                ("case", "keyword", ""),
+                ("default", "keyword", ""),
+                ("return", "keyword", ""),
+                ("break", "keyword", ""),
+                ("continue", "keyword", ""),
+                ("string", "type", ""),
+                ("int", "type", ""),
+                ("int64", "type", ""),
+                ("uint32", "type", ""),
+                ("uint64", "type", ""),
+                ("float64", "type", ""),
+                ("bool", "type", ""),
+                ("byte", "type", ""),
+                ("rune", "type", ""),
+                ("error", "type", ""),
+                ("any", "type", ""),
+                ("true", "const", ""),
+                ("false", "const", ""),
+                ("nil", "const", ""),
+                ("make", "builtin", "func(t Type, size ...int)"),
+                ("len", "builtin", "func(v Type) int"),
+                ("cap", "builtin", "func(v Type) int"),
+                ("append", "builtin", "func(slice []T, elems ...T) []T"),
+                ("fmt.Println", "function", "fmt.Println(a ...any)"),
+                (
+                    "fmt.Printf",
+                    "function",
+                    "fmt.Printf(format string, a ...any)",
+                ),
+                ("errors.New", "function", "errors.New(text string) error"),
+            ]);
+            out.extend(make_snip(&[(
+                "iferr",
+                "if err != nil {\n\treturn ${0:err}\n}",
+                "error guard",
+                "Check error and return immediately.",
+            )]));
+            out
+        }
+        Language::Makefile => make(&[
+            (".PHONY", "keyword", "phony targets"),
+            (".DEFAULT_GOAL", "keyword", "default target"),
+            ("CC", "variable", "C compiler"),
+            ("CXX", "variable", "C++ compiler"),
+            ("FC", "variable", "Fortran compiler"),
+            ("CFLAGS", "variable", "C flags"),
+            ("LDFLAGS", "variable", "linker flags"),
+            ("ifeq", "keyword", "conditional"),
+            ("ifneq", "keyword", "conditional"),
+            ("ifdef", "keyword", "conditional"),
+            ("else", "keyword", "conditional"),
+            ("endif", "keyword", "end conditional"),
+            ("$(wildcard)", "function", "match files"),
+            ("$(patsubst)", "function", "pattern substitute"),
+            ("$(shell)", "function", "run shell command"),
+        ]),
+        Language::Asm => make(&[
+            (".section", "keyword", "directive"),
+            (".global", "keyword", "export symbol"),
+            (".globl", "keyword", "export symbol"),
+            (".text", "keyword", "code section"),
+            (".data", "keyword", "data section"),
+            (".bss", "keyword", "zeroed section"),
+            (".rodata", "keyword", "read-only data"),
+            (".align", "keyword", "alignment"),
+            (".byte", "keyword", "8-bit data"),
+            (".word", "keyword", "16-bit data"),
+            (".long", "keyword", "32-bit data"),
+            (".quad", "keyword", "64-bit data"),
+            (".asciz", "keyword", "NUL-terminated string"),
+            ("mov", "instruction", ""),
+            ("push", "instruction", ""),
+            ("pop", "instruction", ""),
+            ("call", "instruction", ""),
+            ("ret", "instruction", ""),
+            ("jmp", "instruction", ""),
+            ("cmp", "instruction", ""),
+            ("nop", "instruction", ""),
+        ]),
+        Language::LinkerScript => make(&[
+            ("ENTRY", "keyword", "entry point symbol"),
+            ("MEMORY", "keyword", "memory regions"),
+            ("SECTIONS", "keyword", "output sections"),
+            ("KEEP", "keyword", "prevent gc-sections"),
+            ("ALIGN", "keyword", "align location counter"),
+            ("PROVIDE", "keyword", "weak symbol default"),
+            ("LOADADDR", "keyword", "load address of section"),
+            ("ORIGIN", "keyword", "start address of region"),
+            ("LENGTH", "keyword", "size of region"),
+            ("FLASH", "constant", "flash region"),
+            ("RAM", "constant", "ram region"),
+        ]),
+        Language::Toml | Language::Json | Language::Plain => Vec::new(),
     }
 }
 
 /// True when `wanted` (lower-case) matches a word segment after `_`, `.`, `:`, `-`,
-/// or a camelCase uppercase boundary in `text`, or matches segment initials (e.g. `mv` -> `mean_value`).
+/// or a camelCase/acronym boundary in `text`, or matches segment initials (e.g. `mv` -> `mean_value`).
 fn matches_boundary(text: &str, wanted: &str) -> bool {
     if wanted.is_empty() {
         return false;
     }
+    let bytes = text.as_bytes();
     let mut prev: Option<char> = None;
     let mut initials = String::new();
-    for (idx, ch) in text.char_indices() {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    for (pos, &(idx, ch)) in chars.iter().enumerate() {
+        let next = chars.get(pos + 1).map(|&(_, c)| c);
         let is_start = match prev {
             None => true,
             Some(p) => {
-                matches!(p, '_' | '.' | ':' | '-' | '/') || (p.is_lowercase() && ch.is_uppercase())
+                matches!(p, '_' | '.' | ':' | '-' | '/')
+                    || (p.is_lowercase() && ch.is_uppercase())
+                    || (p.is_uppercase()
+                        && ch.is_uppercase()
+                        && next.is_some_and(char::is_lowercase))
             }
         };
         if is_start {
-            if idx > 0 && text[idx..].to_lowercase().starts_with(wanted) {
-                return true;
+            if idx > 0 {
+                let tail = &text[idx..];
+                if tail.len() >= wanted.len()
+                    && tail
+                        .chars()
+                        .zip(wanted.chars())
+                        .all(|(a, b)| a.to_lowercase().next() == Some(b))
+                {
+                    return true;
+                }
             }
             for lc in ch.to_lowercase() {
                 initials.push(lc);
@@ -677,36 +920,58 @@ fn matches_boundary(text: &str, wanted: &str) -> bool {
         }
         prev = Some(ch);
     }
+    let _ = bytes;
     initials.len() >= 2 && initials.starts_with(wanted)
 }
 
-/// How well `query` matches `text`: lower is better, None is no match.
-/// Exact-case prefix (0) < case-insensitive prefix (1) < segment/camelCase boundary (2) <
-/// in-order subsequence starting with the same character (3).
-fn score(text: &str, query: &str) -> Option<u8> {
-    if query.is_empty() || text.starts_with(query) {
-        return Some(0);
+/// Score `query` against `text` (lower is better; `None` means no match).
+/// Tiers: 0 exact prefix, 1 CI prefix, 2 boundary/acronym, 3 mid-word substring,
+/// 4 gap-penalized subsequence.
+fn score(text: &str, query: &str) -> Option<(u8, usize)> {
+    if query.is_empty() {
+        return Some((0, 0));
+    }
+    if text.starts_with(query) {
+        return Some((0, 0));
     }
     let lower = text.to_lowercase();
     let wanted = query.to_lowercase();
     if lower.starts_with(&wanted) {
-        return Some(1);
+        return Some((1, 0));
     }
     if matches_boundary(text, &wanted) {
-        return Some(2);
+        return Some((2, 0));
     }
-    // In-order subsequence that starts with the same character: `cou`
-    // finds `compute`, but `le` does not find `splice`.
-    let mut chars = lower.chars();
-    let mut wanted_chars = wanted.chars();
-    let first = wanted_chars.next()?;
-    (chars.next() == Some(first) && wanted_chars.all(|q| chars.any(|c| c == q))).then_some(3)
+    if let Some(pos) = lower.find(&wanted) {
+        return Some((3, pos));
+    }
+    // Gap-penalized subsequence (allows mid-word or starting match).
+    let mut hay = lower.char_indices();
+    let mut penalty = 0usize;
+    let mut last_end = None;
+    for q in wanted.chars() {
+        let mut found = None;
+        for (idx, c) in hay.by_ref() {
+            if c == q {
+                found = Some(idx);
+                break;
+            }
+        }
+        let idx = found?;
+        if let Some(prev) = last_end {
+            penalty += idx.saturating_sub(prev);
+        } else {
+            penalty += idx * 2;
+        }
+        last_end = Some(idx + q.len_utf8());
+    }
+    Some((4, penalty))
 }
 
 /// Indices of `items` matching `query`, best first, at most `limit`.
-/// Local words identical to the query itself are left out.
+/// Ranks semantic LSP items above project/buffer words and keywords within the same tier.
 pub fn rank(items: &[Candidate], query: &str, limit: usize) -> Vec<usize> {
-    let mut hits: Vec<(u8, &str, usize, usize)> = items
+    let mut hits: Vec<(u8, usize, bool, CandidateSource, &str, usize, usize)> = items
         .iter()
         .enumerate()
         .filter(|(_, c)| {
@@ -714,16 +979,36 @@ pub fn rank(items: &[Candidate], query: &str, limit: usize) -> Vec<usize> {
                 || !matches!(c.kind.as_str(), "word" | "workspace" | "keyword" | "type")
         })
         .filter_map(|(i, c)| {
-            score(&c.filter, query).map(|s| (s, c.sort.as_str(), c.label.len(), i))
+            score(&c.filter, query).map(|(tier, pen)| {
+                (
+                    tier,
+                    pen,
+                    !c.preselect,
+                    c.source,
+                    c.sort.as_str(),
+                    c.label.len(),
+                    i,
+                )
+            })
         })
         .collect();
     hits.sort();
     hits.into_iter().take(limit).map(|(.., i)| i).collect()
 }
 
-/// Plain text of an LSP snippet: `${1:name}` → `name`, `$1`/`$0` removed,
-/// `\$` → `$`, choices `${1|a,b|}` → `a`.
-pub fn strip_snippet(snippet: &str) -> String {
+/// Expand an LSP snippet, returning `(expanded_text, cursor_byte_offset)`.
+/// Positions cursor at `$0` (or the first placeholder body `$1`/`${1:name}`).
+pub fn expand_snippet(snippet: &str) -> (String, usize) {
+    let mut cursor = None;
+    let text = expand_snippet_inner(snippet, 0, &mut cursor);
+    let end = text.len();
+    (text, cursor.unwrap_or(end))
+}
+
+fn expand_snippet_inner(snippet: &str, depth: usize, cursor: &mut Option<usize>) -> String {
+    if depth > 16 {
+        return snippet.to_string();
+    }
     let mut out = String::with_capacity(snippet.len());
     let mut chars = snippet.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -735,51 +1020,89 @@ pub fn strip_snippet(snippet: &str) -> String {
             }
             '$' => match chars.peek() {
                 Some(c) if c.is_ascii_digit() => {
+                    let mut num = String::new();
                     while chars.peek().is_some_and(char::is_ascii_digit) {
-                        chars.next();
+                        num.push(chars.next().unwrap_or('0'));
+                    }
+                    if num == "0" || (num == "1" && cursor.is_none()) {
+                        *cursor = Some(out.len());
                     }
                 }
                 Some('{') => {
                     chars.next();
+                    let mut num = String::new();
                     while chars.peek().is_some_and(char::is_ascii_digit) {
-                        chars.next();
+                        num.push(chars.next().unwrap_or('0'));
                     }
-                    let mut depth = 1;
-                    let mut body = String::new();
-                    let choice = chars.peek() == Some(&'|');
+                    let is_choice = chars.peek() == Some(&'|');
+                    let is_var = num.is_empty() && !is_choice;
                     if matches!(chars.peek(), Some(':' | '|')) {
                         chars.next();
                     }
+                    let mut brace_depth = 1usize;
+                    let mut raw_body = String::new();
                     while let Some(c) = chars.next() {
                         match c {
                             '\\' => {
+                                raw_body.push(c);
                                 if let Some(n) = chars.next() {
-                                    body.push(n);
+                                    raw_body.push(n);
                                 }
                             }
                             '{' => {
-                                depth += 1;
-                                body.push(c);
+                                brace_depth += 1;
+                                raw_body.push(c);
                             }
                             '}' => {
-                                depth -= 1;
-                                if depth == 0 {
+                                brace_depth -= 1;
+                                if brace_depth == 0 {
                                     break;
                                 }
-                                body.push(c);
+                                raw_body.push(c);
                             }
-                            _ => body.push(c),
+                            _ => raw_body.push(c),
                         }
                     }
-                    if choice {
-                        body = body
-                            .trim_end_matches('|')
-                            .split(',')
-                            .next()
-                            .unwrap_or_default()
-                            .into();
+                    if is_var {
+                        // Ignore unsupported `${TM_FILENAME}` variables rather than emitting raw noise.
+                        if let Some((_, default)) = raw_body.split_once(':') {
+                            out.push_str(&expand_snippet_inner(default, depth + 1, cursor));
+                        }
+                        continue;
                     }
-                    out.push_str(&strip_snippet(&body));
+                    let body = if is_choice {
+                        let trimmed = raw_body.trim_end_matches('|');
+                        let mut first = String::new();
+                        let mut esc = false;
+                        for cc in trimmed.chars() {
+                            if esc {
+                                first.push(cc);
+                                esc = false;
+                            } else if cc == '\\' {
+                                esc = true;
+                            } else if cc == ',' {
+                                break;
+                            } else {
+                                first.push(cc);
+                            }
+                        }
+                        first
+                    } else {
+                        raw_body
+                    };
+                    if num == "0" {
+                        *cursor = Some(out.len());
+                    }
+                    let before = out.len();
+                    let expanded = if is_choice {
+                        body
+                    } else {
+                        expand_snippet_inner(&body, depth + 1, cursor)
+                    };
+                    out.push_str(&expanded);
+                    if num == "1" && cursor.is_none() {
+                        *cursor = Some(before + expanded.len());
+                    }
                 }
                 _ => out.push('$'),
             },
@@ -787,4 +1110,10 @@ pub fn strip_snippet(snippet: &str) -> String {
         }
     }
     out
+}
+
+/// Plain text of an LSP snippet: `${1:name}` → `name`, `$1`/`$0` removed,
+/// `\$` → `$`, choices `${1|a,b|}` → `a`.
+pub fn strip_snippet(snippet: &str) -> String {
+    expand_snippet(snippet).0
 }

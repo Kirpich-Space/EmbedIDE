@@ -29,6 +29,7 @@ pub mod syntax;
 pub mod vim;
 
 pub use document::{EditorError, EditorState, Position, Register, Selection};
+pub use search::line_matches;
 pub use session::{Editor, Effect};
 
 /// Why an edit or slice was rejected. Rejected operations leave state unchanged.

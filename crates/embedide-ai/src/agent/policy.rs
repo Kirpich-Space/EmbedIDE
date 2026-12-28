@@ -1015,11 +1015,26 @@ fn embed_command(args: &[String]) -> CommandClass {
         .map(String::as_str);
     match (words.next(), words.next()) {
         (Some("build" | "clean"), _) => CommandClass::Dev,
-        (Some("doctor" | "targets" | "toolchains"), _) | (None, _) => CommandClass::Read,
+        (Some("doctor" | "targets" | "toolchains" | "binary" | "svd" | "context"), _)
+        | (None, _) => CommandClass::Read,
         (Some("toolchain"), Some("list" | "detect" | "info" | "recommend")) => CommandClass::Read,
+        (Some("serial"), Some("ports")) => CommandClass::Read,
         (Some("project"), Some("info" | "templates")) => CommandClass::Read,
         (Some("project"), Some("init")) => CommandClass::Dev,
         (Some("config"), Some("list" | "get" | "path")) => CommandClass::Read,
+        (Some("index"), Some("impact" | "symbols")) => CommandClass::Read,
+        (Some("index"), Some("build")) => CommandClass::Dev,
+        (Some("task"), Some("list")) => CommandClass::Read,
+        (Some("task"), Some("run")) => {
+            if args.iter().any(|a| a == "--confirm-hardware") {
+                CommandClass::Sensitive(
+                    "embed task run --confirm-hardware touches physical hardware".into(),
+                )
+            } else {
+                CommandClass::Dev
+            }
+        }
+        (Some("debug"), Some("run")) => CommandClass::Dev,
         (Some(other), _) => CommandClass::Sensitive(format!(
             "embed {other} changes configuration, starts a shell or contacts a provider"
         )),
@@ -1082,6 +1097,21 @@ fn git(args: &[String]) -> CommandClass {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn embed_engineering_commands_and_hardware_flag_are_classified() {
+        let dir = std::env::temp_dir();
+        let r = Rules::new(Policy::WorkspaceWrite, &dir, &[]);
+        assert_eq!(r.command("embed binary size app.elf"), CommandClass::Read);
+        assert_eq!(r.command("embed svd inspect mcu.svd"), CommandClass::Read);
+        assert_eq!(r.command("embed context ."), CommandClass::Read);
+        assert_eq!(r.command("embed index build ."), CommandClass::Dev);
+        assert_eq!(r.command("embed task run build"), CommandClass::Dev);
+        assert!(matches!(
+            r.command("embed task run flash --confirm-hardware"),
+            CommandClass::Sensitive(_)
+        ));
+    }
 
     fn rules(policy: Policy) -> (Rules, PathBuf) {
         let dir = std::env::temp_dir().join(format!("embedide-policy-{}", std::process::id()));

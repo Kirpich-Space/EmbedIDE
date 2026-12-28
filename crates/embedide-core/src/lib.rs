@@ -6,6 +6,7 @@ compile_error!(
 );
 
 pub mod binary;
+pub mod binintel;
 pub mod config;
 pub mod debug;
 pub mod diagnostics;
@@ -13,8 +14,10 @@ pub mod disasm;
 pub mod elf;
 pub mod explorer;
 pub mod hardware;
+pub mod index;
 pub mod lsp;
 pub mod process;
+pub mod svd;
 
 pub use embedide_editor as editor;
 pub use embedide_editor::{Editor, EditorError, EditorState, Effect};
@@ -178,8 +181,11 @@ pub fn toolchains() -> Vec<ToolStatus> {
         "arduino-cli",
         "pio",
         "esptool",
+        "avrdude",
+        "st-flash",
         "ninja",
         "rustc",
+        "rustup",
         "cargo",
         "gcc",
         "g++",
@@ -193,8 +199,22 @@ pub fn toolchains() -> Vec<ToolStatus> {
         "gmake",
         "arm-none-eabi-gcc",
         "arm-none-eabi-gdb",
+        "riscv64-elf-gcc",
+        "riscv64-unknown-elf-gcc",
+        "avr-gcc",
         "gdb",
         "openocd",
+        "qemu-system-arm",
+        "qemu-system-riscv32",
+        "qemu-arm",
+        "qemu-x86_64",
+        "objdump",
+        "llvm-objdump",
+        "readelf",
+        "nm",
+        "size",
+        "llvm-size",
+        "ld.lld",
         "clangd",
         "rust-analyzer",
         "zls",
@@ -231,6 +251,13 @@ fn find_executable(name: &str, path: &OsStr) -> Option<PathBuf> {
 pub fn targets() -> Result<serde_json::Value> {
     Ok(serde_json::from_str(include_str!(
         "../data/legacy-targets.json"
+    ))?)
+}
+
+/// Read the extended embedded board catalog (RP2040/RP2350, ESP32, nRF, AVR, RISC-V, QEMU).
+pub fn extended_targets() -> Result<serde_json::Value> {
+    Ok(serde_json::from_str(include_str!(
+        "../data/embedded-boards.json"
     ))?)
 }
 

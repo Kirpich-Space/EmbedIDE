@@ -7,6 +7,7 @@
 //! A full library (e.g. `object`) was not needed for this read-only view;
 //! the reader is ~300 lines with no dependencies.
 use crate::{Error, Result};
+use serde::Serialize;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -19,16 +20,20 @@ use std::{
 const MAX_TABLE: u64 = 64 * 1024 * 1024;
 /// Symbols listed at most.
 const MAX_SYMBOLS: usize = 200_000;
+/// Relocations listed at most.
+const MAX_RELOCS: usize = 100_000;
 
 /// One program header (segment).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Segment {
     /// `LOAD`, `DYNAMIC`, `INTERP`, … or the number.
     pub kind: String,
     /// File offset.
     pub offset: u64,
-    /// Virtual address.
+    /// Virtual address (VMA).
     pub vaddr: u64,
+    /// Physical / Load address (LMA, used in embedded Flash images).
+    pub paddr: u64,
     /// Bytes in the file.
     pub filesz: u64,
     /// Bytes in memory.
@@ -38,7 +43,7 @@ pub struct Segment {
 }
 
 /// One section header.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Section {
     /// Name from the section-name string table.
     pub name: String,
@@ -62,7 +67,7 @@ impl Section {
 }
 
 /// One symbol.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Symbol {
     /// Name (may be empty).
     pub name: String,
@@ -80,8 +85,201 @@ pub struct Symbol {
     pub dynamic: bool,
 }
 
+/// One relocation entry (`SHT_REL` or `SHT_RELA`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Relocation {
+    /// Target relocation section name (e.g. `.rela.text`, `.rela.plt`).
+    pub section: String,
+    /// Byte offset or virtual address of the relocation site.
+    pub offset: u64,
+    /// Architecture-specific relocation type code (`r_type`).
+    pub kind: u32,
+    /// Referenced symbol name (if resolved).
+    pub sym_name: String,
+    /// Explicit addend for `SHT_RELA`, or `None` for `SHT_REL`.
+    pub addend: Option<i64>,
+}
+
+impl Relocation {
+    /// Architecture-aware symbolic relocation name when known.
+    pub fn kind_name(&self, machine_id: u16) -> &'static str {
+        relocation_name(machine_id, self.kind)
+    }
+}
+
+/// Symbolic name for common x86-64, ARM, AArch64, and RISC-V relocation types.
+pub fn relocation_name(machine_id: u16, kind: u32) -> &'static str {
+    match (machine_id, kind) {
+        // x86-64 (EM_X86_64 = 62)
+        (62, 0) => "R_X86_64_NONE",
+        (62, 1) => "R_X86_64_64",
+        (62, 2) => "R_X86_64_PC32",
+        (62, 3) => "R_X86_64_GOT32",
+        (62, 4) => "R_X86_64_PLT32",
+        (62, 6) => "R_X86_64_GLOB_DAT",
+        (62, 7) => "R_X86_64_JUMP_SLOT",
+        (62, 8) => "R_X86_64_RELATIVE",
+        (62, 9) => "R_X86_64_GOTPCREL",
+        (62, 10) => "R_X86_64_32",
+        (62, 11) => "R_X86_64_32S",
+        (62, 41) => "R_X86_64_GOTPCRELX",
+        (62, 42) => "R_X86_64_REX_GOTPCRELX",
+        // ARM (EM_ARM = 40)
+        (40, 0) => "R_ARM_NONE",
+        (40, 2) => "R_ARM_ABS32",
+        (40, 3) => "R_ARM_REL32",
+        (40, 10) => "R_ARM_THM_CALL",
+        (40, 28) => "R_ARM_CALL",
+        (40, 29) => "R_ARM_JUMP24",
+        (40, 30) => "R_ARM_THM_JUMP24",
+        (40, 38) => "R_ARM_TARGET1",
+        (40, 42) => "R_ARM_PREL31",
+        (40, 43) => "R_ARM_MOVW_ABS_NC",
+        (40, 44) => "R_ARM_MOVT_ABS",
+        (40, 47) => "R_ARM_THM_MOVW_ABS_NC",
+        (40, 48) => "R_ARM_THM_MOVT_ABS",
+        // AArch64 (EM_AARCH64 = 183)
+        (183, 0) => "R_AARCH64_NONE",
+        (183, 257) => "R_AARCH64_ABS64",
+        (183, 275) => "R_AARCH64_ADR_PREL_PG_HI21",
+        (183, 277) => "R_AARCH64_ADD_ABS_LO12_NC",
+        (183, 282) => "R_AARCH64_JUMP26",
+        (183, 283) => "R_AARCH64_CALL26",
+        (183, 1027) => "R_AARCH64_RELATIVE",
+        // RISC-V (EM_RISCV = 243)
+        (243, 0) => "R_RISCV_NONE",
+        (243, 1) => "R_RISCV_32",
+        (243, 2) => "R_RISCV_64",
+        (243, 3) => "R_RISCV_RELATIVE",
+        (243, 16) => "R_RISCV_BRANCH",
+        (243, 17) => "R_RISCV_JAL",
+        (243, 18) => "R_RISCV_CALL",
+        (243, 19) => "R_RISCV_CALL_PLT",
+        (243, 23) => "R_RISCV_PCREL_HI20",
+        (243, 24) => "R_RISCV_PCREL_LO12_I",
+        (243, 26) => "R_RISCV_HI20",
+        (243, 27) => "R_RISCV_LO12_I",
+        (243, 44) => "R_RISCV_RVC_BRANCH",
+        (243, 45) => "R_RISCV_RVC_JUMP",
+        (243, 51) => "R_RISCV_RELAX",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Summary of DWARF debug sections and compilation-unit versions inside an ELF binary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DwarfSummary {
+    /// Names of `.debug_*` sections present.
+    pub sections: Vec<String>,
+    /// Total byte size across all `.debug_*` sections.
+    pub total_bytes: u64,
+    /// Distinct DWARF versions parsed from `.debug_info` CU headers.
+    pub versions: Vec<u16>,
+    /// True when `.debug_line` is present.
+    pub has_line_info: bool,
+    /// True when `.debug_frame` or `.eh_frame` is present.
+    pub has_frames: bool,
+}
+
+/// Bounds-checked DWARF metadata inspection without external dependencies.
+pub fn inspect_dwarf(elf: &Elf, data: &[u8]) -> DwarfSummary {
+    let mut summary = DwarfSummary::default();
+    let mut debug_info_sec = None;
+    for s in &elf.sections {
+        if s.name.starts_with(".debug_") {
+            summary.sections.push(s.name.clone());
+            summary.total_bytes = summary.total_bytes.saturating_add(s.size);
+            if s.name == ".debug_line" {
+                summary.has_line_info = true;
+            }
+            if s.name == ".debug_frame" {
+                summary.has_frames = true;
+            }
+            if s.name == ".debug_info" {
+                debug_info_sec = Some(s);
+            }
+        } else if s.name == ".eh_frame" {
+            summary.has_frames = true;
+        }
+    }
+    if let Some(sec) = debug_info_sec {
+        let start = usize::try_from(sec.offset).ok();
+        let len = usize::try_from(sec.size.min(MAX_TABLE)).ok();
+        if let (Some(st), Some(ln)) = (start, len) {
+            if let Some(end) = st.checked_add(ln) {
+                if let Some(buf) = data.get(st..end) {
+                    let read_u16 = |off: usize| -> Option<u16> {
+                        let b = buf.get(off..off.checked_add(2)?)?;
+                        Some(if elf.little {
+                            u16::from_le_bytes([b[0], b[1]])
+                        } else {
+                            u16::from_be_bytes([b[0], b[1]])
+                        })
+                    };
+                    let read_u32 = |off: usize| -> Option<u32> {
+                        let b = buf.get(off..off.checked_add(4)?)?;
+                        Some(if elf.little {
+                            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                        } else {
+                            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+                        })
+                    };
+                    let read_u64 = |off: usize| -> Option<u64> {
+                        let b = buf.get(off..off.checked_add(8)?)?;
+                        let arr: [u8; 8] = b.try_into().ok()?;
+                        Some(if elf.little {
+                            u64::from_le_bytes(arr)
+                        } else {
+                            u64::from_be_bytes(arr)
+                        })
+                    };
+                    let mut off = 0usize;
+                    let mut count = 0usize;
+                    while count < 64 && off < buf.len() {
+                        let Some(first_len) = read_u32(off) else {
+                            break;
+                        };
+                        if first_len == 0 {
+                            break;
+                        }
+                        let (unit_len, ver_off, hdr_len) = if first_len == u32::MAX {
+                            let Some(len64) = read_u64(off.saturating_add(4)) else {
+                                break;
+                            };
+                            let Ok(len_us) = usize::try_from(len64) else {
+                                break;
+                            };
+                            (len_us, off.saturating_add(12), 12usize)
+                        } else {
+                            (first_len as usize, off.saturating_add(4), 4usize)
+                        };
+                        if let Some(ver) = read_u16(ver_off) {
+                            if (1..=6).contains(&ver) && !summary.versions.contains(&ver) {
+                                summary.versions.push(ver);
+                            }
+                        }
+                        let Some(next) = off
+                            .checked_add(hdr_len)
+                            .and_then(|v| v.checked_add(unit_len))
+                        else {
+                            break;
+                        };
+                        if next <= off || next > buf.len() {
+                            break;
+                        }
+                        off = next;
+                        count += 1;
+                    }
+                    summary.versions.sort_unstable();
+                }
+            }
+        }
+    }
+    summary
+}
+
 /// What the inspector shows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Elf {
     /// 32 or 64.
     pub class: u8,
@@ -93,16 +291,24 @@ pub struct Elf {
     pub machine: String,
     /// Raw `e_machine`.
     pub machine_id: u16,
+    /// Architecture-specific processor flags (`e_flags`).
+    pub flags: u32,
     /// OS/ABI byte.
     pub osabi: u8,
     /// Entry point address.
     pub entry: u64,
+    /// Dynamic linker path from `PT_INTERP`, when present.
+    pub interp: Option<String>,
     /// Program headers.
     pub segments: Vec<Segment>,
     /// Section headers.
     pub sections: Vec<Section>,
     /// Symbols (both tables), sorted by address.
     pub symbols: Vec<Symbol>,
+    /// Relocation entries from `SHT_REL` / `SHT_RELA` sections.
+    pub relocations: Vec<Relocation>,
+    /// Names of present DWARF debug sections (`.debug_*`).
+    pub dwarf_sections: Vec<String>,
     /// Problems found while reading (truncated tables and the like).
     pub notes: Vec<String>,
 }
@@ -342,6 +548,7 @@ fn parse_source(data: &dyn Source) -> Result<Elf> {
         phoff.ok_or_else(truncated)?,
         shoff.ok_or_else(truncated)?,
     );
+    let e_flags = r.u32(flags_at).ok_or_else(truncated)?;
     let field = |n: u64| r.u16(flags_at + 4 + 2 * n).ok_or_else(truncated);
     let (phentsize, phnum, shentsize, shnum, shstrndx) =
         (field(1)?, field(2)?, field(3)?, field(4)?, field(5)?);
@@ -377,14 +584,16 @@ fn parse_source(data: &dyn Source) -> Result<Elf> {
         shnum,
         if wide { 64 } else { 40 },
     );
+    let mut interp: Option<String> = None;
     let segments = ph
         .iter()
         .filter_map(|&at| {
             let p_type = r.u32(at)?;
-            let (offset, vaddr, filesz, memsz, flags) = if wide {
+            let (offset, vaddr, paddr, filesz, memsz, flags) = if wide {
                 (
                     r.u64(at + 8)?,
                     r.u64(at + 16)?,
+                    r.u64(at + 24)?,
                     r.u64(at + 32)?,
                     r.u64(at + 40)?,
                     r.u32(at + 4)?,
@@ -393,11 +602,18 @@ fn parse_source(data: &dyn Source) -> Result<Elf> {
                 (
                     u64::from(r.u32(at + 4)?),
                     u64::from(r.u32(at + 8)?),
+                    u64::from(r.u32(at + 12)?),
                     u64::from(r.u32(at + 16)?),
                     u64::from(r.u32(at + 20)?),
                     r.u32(at + 24)?,
                 )
             };
+            if p_type == 3 && filesz > 0 && filesz <= 4096 && interp.is_none() {
+                let s = r.cstr(offset);
+                if !s.is_empty() {
+                    interp = Some(s);
+                }
+            }
             let kind = match p_type {
                 0 => "NULL".into(),
                 1 => "LOAD".into(),
@@ -410,12 +626,14 @@ fn parse_source(data: &dyn Source) -> Result<Elf> {
                 0x6474_e551 => "GNU_STACK".into(),
                 0x6474_e552 => "GNU_RELRO".into(),
                 0x6474_e553 => "GNU_PROPERTY".into(),
+                0x7000_0001 => "ARM_EXIDX".into(),
                 n => format!("0x{n:x}"),
             };
             Some(Segment {
                 kind,
                 offset,
                 vaddr,
+                paddr,
                 filesz,
                 memsz,
                 flags: flags_rwx(flags & 4 != 0, flags & 2 != 0, flags & 1 != 0),
@@ -572,17 +790,124 @@ fn parse_source(data: &dyn Source) -> Result<Elf> {
         }
     }
     symbols.sort_by(|a, b| a.value.cmp(&b.value).then_with(|| a.name.cmp(&b.name)));
+
+    // Parse relocation tables (`SHT_RELA=4`, `SHT_REL=9`) linked to a symtab.
+    let mut relocations = Vec::new();
+    for (sec_idx, s) in raws.iter().enumerate() {
+        if s.kind != 4 && s.kind != 9 {
+            continue;
+        }
+        let is_rela = s.kind == 4;
+        let entsize = match (wide, is_rela) {
+            (true, true) => 24,
+            (true, false) => 16,
+            (false, true) => 12,
+            (false, false) => 8,
+        };
+        if s.entsize != 0 && s.entsize < entsize {
+            continue;
+        }
+        if s.size > MAX_TABLE
+            || s.offset
+                .checked_add(s.size)
+                .is_none_or(|end| end > data.len())
+        {
+            notes.push("Relocation table is truncated".into());
+            continue;
+        }
+        let sec_name = sections
+            .get(sec_idx)
+            .map(|sec| sec.name.clone())
+            .unwrap_or_default();
+        let sym_sec = raws.get(s.link as usize);
+        let sym_strtab = sym_sec.and_then(|st| raws.get(st.link as usize).map(|t| t.offset));
+        let sym_entsize = if wide { 24u64 } else { 16u64 };
+        let sym_name_of = |sym_idx: u64| -> String {
+            let (Some(ss), Some(strtab)) = (sym_sec, sym_strtab) else {
+                return String::new();
+            };
+            if ss.kind != 2 && ss.kind != 11 {
+                return String::new();
+            }
+            let sym_off = ss
+                .offset
+                .saturating_add(sym_idx.saturating_mul(sym_entsize));
+            if sym_off + sym_entsize > ss.offset.saturating_add(ss.size) {
+                return String::new();
+            }
+            r.u32(sym_off)
+                .and_then(|n| strtab.checked_add(u64::from(n)))
+                .map(|o| r.cstr(o))
+                .unwrap_or_default()
+        };
+        let count = s.size / entsize;
+        for i in 0..count {
+            if relocations.len() >= MAX_RELOCS {
+                notes.push(format!(
+                    "Only the first {MAX_RELOCS} relocations are listed"
+                ));
+                break;
+            }
+            let at = s.offset + i * entsize;
+            let parsed = if wide {
+                let Some(offset) = r.u64(at) else { break };
+                let Some(info) = r.u64(at + 8) else { break };
+                let addend = if is_rela {
+                    let Some(a) = r.u64(at + 16) else { break };
+                    Some(a as i64)
+                } else {
+                    None
+                };
+                (offset, info >> 32, (info & 0xffff_ffff) as u32, addend)
+            } else {
+                let Some(offset) = r.u32(at).map(u64::from) else {
+                    break;
+                };
+                let Some(info) = r.u32(at + 4) else { break };
+                let addend = if is_rela {
+                    let Some(a) = r.u32(at + 8) else { break };
+                    Some(i64::from(a as i32))
+                } else {
+                    None
+                };
+                (
+                    offset,
+                    u64::from(info >> 8),
+                    u32::from((info & 0xff) as u8),
+                    addend,
+                )
+            };
+            relocations.push(Relocation {
+                section: sec_name.clone(),
+                offset: parsed.0,
+                sym_name: sym_name_of(parsed.1),
+                kind: parsed.2,
+                addend: parsed.3,
+            });
+        }
+    }
+
+    let dwarf_sections = sections
+        .iter()
+        .filter(|s| s.name.starts_with(".debug_"))
+        .map(|s| s.name.clone())
+        .collect();
+
     Ok(Elf {
         class: if wide { 64 } else { 32 },
         little,
         kind,
         machine: machine_name(machine_id),
         machine_id,
+        flags: e_flags,
         osabi: ident[7],
         entry,
+        interp,
         segments,
         sections,
         symbols,
+        relocations,
+        dwarf_sections,
         notes,
     })
 }

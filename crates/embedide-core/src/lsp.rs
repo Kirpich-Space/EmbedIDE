@@ -45,7 +45,7 @@ const INCOMING: usize = 64;
 /// Completion items kept from one response.
 const MAX_ITEMS: usize = 2000;
 
-/// Built-in server for a language id (`rust`, `c`, `cpp`, `zig`, `fortran`, `r`).
+/// Built-in server for a language id (`rust`, `c`, `cpp`, `zig`, `python`, `go`, `fortran`, `r`).
 ///
 /// rust-analyzer runs with build scripts and procedural macros disabled:
 /// opening a file must not execute project code. Enable them through
@@ -63,6 +63,16 @@ pub fn default_server(language: &str) -> Option<LspServerConfig> {
         ),
         "c" | "cpp" => ("clangd", vec!["--header-insertion=never".to_string()], None),
         "zig" => ("zls", vec![], None),
+        "python" => {
+            if on_path("pyright-langserver") {
+                ("pyright-langserver", vec!["--stdio".to_string()], None)
+            } else if on_path("basedpyright-langserver") {
+                ("basedpyright-langserver", vec!["--stdio".to_string()], None)
+            } else {
+                ("pylsp", vec![], None)
+            }
+        }
+        "go" => ("gopls", vec![], None),
         "fortran" => ("fortls", vec![], None),
         "r" => (
             "R",
@@ -79,6 +89,12 @@ pub fn default_server(language: &str) -> Option<LspServerConfig> {
         command: command.into(),
         args,
         initialization_options: init,
+    })
+}
+
+fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| {
+        std::env::split_paths(&p).any(|dir| dir.is_absolute() && dir.join(name).is_file())
     })
 }
 
@@ -143,20 +159,78 @@ pub fn offset(state: &EditorState, line: u32, character: u32, utf8: bool) -> Opt
     Some(range.start + text.len())
 }
 
+/// Convert a 0-based LSP column (`character`) on `line_text` into a 1-based Unicode scalar column.
+pub fn lsp_column_to_scalar(line_text: &str, character: u32, utf8: bool) -> usize {
+    let mut units = 0usize;
+    let mut scalar = 1usize;
+    for ch in line_text.chars() {
+        if units >= character as usize {
+            return scalar;
+        }
+        units += if utf8 { ch.len_utf8() } else { ch.len_utf16() };
+        scalar += 1;
+    }
+    scalar
+}
+
 /// LSP range in (line, character) pairs, not yet converted to bytes.
 pub type LspRange = ((u32, u32), (u32, u32));
+
+/// File location returned by definition or references requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Location {
+    /// Decoded local path.
+    pub path: PathBuf,
+    /// LSP `(line, character)` range.
+    pub range: LspRange,
+}
+
+/// One text replacement inside a [`WorkspaceEdit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextEdit {
+    /// LSP `(line, character)` range to replace.
+    pub range: LspRange,
+    /// Replacement text.
+    pub new_text: String,
+}
+
+/// Multi-file edits returned by `textDocument/rename`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkspaceEdit {
+    /// Per-file edits (paths decoded from `file://` URIs).
+    pub changes: BTreeMap<PathBuf, Vec<TextEdit>>,
+}
+
+/// One callable signature returned by `textDocument/signatureHelp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureInfo {
+    /// Rendered signature string.
+    pub label: String,
+    /// Active parameter index within the signature, if reported.
+    pub active_parameter: Option<usize>,
+    /// Short documentation text, if supplied.
+    pub documentation: String,
+}
 
 /// One completion item as the server sent it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     /// Shown text.
     pub label: String,
-    /// Inserted text (snippets reduced to plain text).
+    /// Inserted text (snippets reduced to plain text for backward compatibility).
     pub insert: String,
+    /// Raw insert text preserving snippet placeholders when `is_snippet` is true.
+    pub raw_insert: String,
+    /// Whether the server marked `insertTextFormat` as a snippet (`2`).
+    pub is_snippet: bool,
     /// Kind name (`function`, `struct`, …).
     pub kind: String,
     /// Type or signature.
     pub detail: String,
+    /// Short documentation text (bounded).
+    pub documentation: String,
+    /// Server asked to preselect this item.
+    pub preselect: bool,
     /// Matched against the typed text.
     pub filter: String,
     /// Server order.
@@ -210,8 +284,56 @@ pub enum Event {
         /// The server wants to be asked again as the user types.
         incomplete: bool,
     },
+    /// Answer to a `textDocument/definition` request.
+    Definition {
+        /// Id returned by [`Client::definition`].
+        request: u64,
+        /// Candidate target locations.
+        locations: Vec<Location>,
+    },
+    /// Answer to a `textDocument/hover` request.
+    Hover {
+        /// Id returned by [`Client::hover`].
+        request: u64,
+        /// Plaintext/markdown hover summary.
+        contents: String,
+    },
+    /// Answer to a `textDocument/references` request.
+    References {
+        /// Id returned by [`Client::references`].
+        request: u64,
+        /// Matching reference locations.
+        locations: Vec<Location>,
+    },
+    /// Answer to a `textDocument/rename` request.
+    Rename {
+        /// Id returned by [`Client::rename`].
+        request: u64,
+        /// Resulting workspace edit, if any.
+        edit: Option<WorkspaceEdit>,
+        /// Server error message if rename failed.
+        error: Option<String>,
+    },
+    /// Answer to a `textDocument/signatureHelp` request.
+    SignatureHelp {
+        /// Id returned by [`Client::signature_help`].
+        request: u64,
+        /// Available signatures.
+        signatures: Vec<SignatureInfo>,
+        /// Active signature index.
+        active_signature: usize,
+    },
     /// The server failed or exited; the client is unusable.
     Stopped(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingKind {
+    Definition,
+    Hover,
+    References,
+    Rename,
+    SignatureHelp,
 }
 
 enum Incoming {
@@ -244,6 +366,8 @@ pub struct Client {
     next_id: u64,
     initialize_id: u64,
     latest: Option<u64>,
+    pending: BTreeMap<u64, PendingKind>,
+    queued_diagnostics: Vec<Value>,
     documents: BTreeMap<PathBuf, Document>,
     trigger_characters: Vec<String>,
 }
@@ -434,6 +558,130 @@ fn range_of(value: &Value) -> Option<LspRange> {
     Some((point(value.get("start")?)?, point(value.get("end")?)?))
 }
 
+fn extract_markup(value: &Value, max_chars: usize) -> String {
+    let raw = match value {
+        Value::String(s) => s.as_str(),
+        Value::Object(map) => map.get("value").and_then(Value::as_str).unwrap_or(""),
+        Value::Array(items) => {
+            let mut joined = String::new();
+            for item in items {
+                let part = extract_markup(item, max_chars);
+                if !part.is_empty() {
+                    if !joined.is_empty() {
+                        joined.push('\n');
+                    }
+                    joined.push_str(&part);
+                }
+            }
+            return joined.trim().chars().take(max_chars).collect();
+        }
+        _ => "",
+    };
+    raw.trim().chars().take(max_chars).collect()
+}
+
+fn parse_locations(value: &Value) -> Vec<Location> {
+    let parse_one = |v: &Value| -> Option<Location> {
+        if let Some(uri) = v.get("targetUri").and_then(Value::as_str) {
+            let path = uri_to_path(uri)?;
+            let range = v
+                .get("targetSelectionRange")
+                .and_then(range_of)
+                .or_else(|| v.get("targetRange").and_then(range_of))?;
+            return Some(Location { path, range });
+        }
+        let uri = v.get("uri").and_then(Value::as_str)?;
+        let path = uri_to_path(uri)?;
+        let range = v.get("range").and_then(range_of)?;
+        Some(Location { path, range })
+    };
+    match value {
+        Value::Object(_) => parse_one(value).into_iter().collect(),
+        Value::Array(arr) => arr.iter().filter_map(parse_one).take(500).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_workspace_edit(value: &Value) -> Option<WorkspaceEdit> {
+    let mut changes: BTreeMap<PathBuf, Vec<TextEdit>> = BTreeMap::new();
+    let push_edits = |changes: &mut BTreeMap<PathBuf, Vec<TextEdit>>, uri: &str, arr: &[Value]| {
+        let Some(path) = uri_to_path(uri) else {
+            return;
+        };
+        let entry = changes.entry(path).or_default();
+        for e in arr {
+            let Some(range) = e.get("range").and_then(range_of) else {
+                continue;
+            };
+            let Some(new_text) = e.get("newText").and_then(Value::as_str) else {
+                continue;
+            };
+            entry.push(TextEdit {
+                range,
+                new_text: new_text.to_string(),
+            });
+        }
+    };
+    if let Some(map) = value.get("changes").and_then(Value::as_object) {
+        for (uri, edits) in map {
+            if let Some(arr) = edits.as_array() {
+                push_edits(&mut changes, uri, arr);
+            }
+        }
+    }
+    if let Some(docs) = value.get("documentChanges").and_then(Value::as_array) {
+        for doc in docs {
+            if let (Some(uri), Some(arr)) = (
+                doc.get("textDocument")
+                    .and_then(|td| td.get("uri"))
+                    .and_then(Value::as_str),
+                doc.get("edits").and_then(Value::as_array),
+            ) {
+                push_edits(&mut changes, uri, arr);
+            }
+        }
+    }
+    changes.retain(|_, v| !v.is_empty());
+    (!changes.is_empty()).then_some(WorkspaceEdit { changes })
+}
+
+fn parse_signature_help(value: &Value) -> (Vec<SignatureInfo>, usize) {
+    let active_sig = value
+        .get("activeSignature")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let default_param = value
+        .get("activeParameter")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let sigs = value
+        .get("signatures")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    let label = s.get("label")?.as_str()?.trim().to_string();
+                    let active_parameter = s
+                        .get("activeParameter")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .or(default_param);
+                    let documentation = s
+                        .get("documentation")
+                        .map_or_else(String::new, |d| extract_markup(d, 400));
+                    Some(SignatureInfo {
+                        label,
+                        active_parameter,
+                        documentation,
+                    })
+                })
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default();
+    (sigs, active_sig)
+}
+
 /// Parse a `textDocument/completion` result (`CompletionList`, an item
 /// array, or null). Malformed items are skipped.
 pub fn parse_completion(result: &Value) -> (Vec<Item>, bool) {
@@ -465,6 +713,7 @@ pub fn parse_completion(result: &Value) -> (Vec<Item>, bool) {
                 .get("insertTextFormat")
                 .and_then(Value::as_u64)
                 .or(default_format);
+            let is_snippet = format == Some(2);
             let edit = item.get("textEdit");
             let (raw, range) = match edit {
                 Some(edit) => (
@@ -480,10 +729,10 @@ pub fn parse_completion(result: &Value) -> (Vec<Item>, bool) {
                     default_range,
                 ),
             };
-            let insert = if format == Some(2) {
+            let insert = if is_snippet {
                 strip_snippet(&raw)
             } else {
-                raw
+                raw.clone()
             };
             let suffix = item
                 .get("labelDetails")
@@ -497,6 +746,13 @@ pub fn parse_completion(result: &Value) -> (Vec<Item>, bool) {
                     .unwrap_or("")
                     .to_string()
             });
+            let documentation = item
+                .get("documentation")
+                .map_or_else(String::new, |d| extract_markup(d, 800));
+            let preselect = item
+                .get("preselect")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             Some(Item {
                 filter: text("filterText").unwrap_or_else(|| label.trim().to_string()),
                 sort: text("sortText").unwrap_or_default(),
@@ -504,6 +760,10 @@ pub fn parse_completion(result: &Value) -> (Vec<Item>, bool) {
                 label: format!("{}{suffix}", label.trim()),
                 detail: detail.lines().next().unwrap_or("").trim().to_string(),
                 insert,
+                raw_insert: raw,
+                is_snippet,
+                documentation,
+                preselect,
                 range,
             })
         })
@@ -550,7 +810,7 @@ fn newest_clangd(path_dirs: &[PathBuf], llvm_roots: &[PathBuf]) -> Option<PathBu
 /// The program to start for the configured `command`. A bare `clangd` that is not on PATH is looked up under
 /// the names packages give it: FreeBSD installs `clangd21` and `/usr/local/llvm21/bin/clangd`, Debian
 /// `clangd-21` and `/usr/lib/llvm-21/bin/clangd`. The newest version found wins; anything else is used as given.
-fn resolve_program(command: &str) -> std::ffi::OsString {
+pub fn resolve_program(command: &str) -> std::ffi::OsString {
     if command != "clangd" {
         return command.into();
     }
@@ -613,6 +873,8 @@ impl Client {
             next_id: 1,
             initialize_id: 0,
             latest: None,
+            pending: BTreeMap::new(),
+            queued_diagnostics: Vec::new(),
             documents: BTreeMap::new(),
             trigger_characters: Vec::new(),
         };
@@ -636,11 +898,22 @@ impl Client {
                         "completion": {
                             "contextSupport": true,
                             "completionItem": {
-                                "snippetSupport": false,
+                                "snippetSupport": true,
+                                "documentationFormat": ["plaintext", "markdown"],
                                 "insertReplaceSupport": true,
                                 "labelDetailsSupport": true
                             },
                             "completionList": { "itemDefaults": ["editRange", "insertTextFormat"] }
+                        },
+                        "definition": { "linkSupport": true },
+                        "hover": { "contentFormat": ["plaintext", "markdown"] },
+                        "references": {},
+                        "rename": { "prepareSupport": false },
+                        "signatureHelp": {
+                            "signatureInformation": {
+                                "documentationFormat": ["plaintext", "markdown"],
+                                "parameterInformation": { "labelOffsetSupport": false }
+                            }
                         }
                     },
                     "window": { "workDoneProgress": false }
@@ -742,6 +1015,123 @@ impl Client {
         }
     }
 
+    /// Cancel the latest in-flight completion request (if any).
+    pub fn cancel_latest(&mut self) {
+        if let Some(old) = self.latest.take() {
+            self.notify("$/cancelRequest", json!({ "id": old }));
+        }
+    }
+
+    /// Ensure the server has an up-to-date copy of `path` (sends `didOpen` or `didChange`).
+    pub fn sync_document(&mut self, path: &Path, language: &str, state: &EditorState) -> bool {
+        self.phase == Phase::Ready && self.sync(path, language, state)
+    }
+
+    fn send_position_request(
+        &mut self,
+        method: &str,
+        kind: PendingKind,
+        path: &Path,
+        language: &str,
+        state: &EditorState,
+        extra: Option<(&str, Value)>,
+    ) -> Option<u64> {
+        if self.phase != Phase::Ready || !self.sync(path, language, state) {
+            return None;
+        }
+        let (line, character) = cursor_position(state, self.utf8)?;
+        let mut params = json!({
+            "textDocument": { "uri": file_uri(path) },
+            "position": { "line": line, "character": character },
+        });
+        if let (Some((k, v)), Some(obj)) = (extra, params.as_object_mut()) {
+            obj.insert(k.into(), v);
+        }
+        let id = self.request(method, params)?;
+        self.pending.insert(id, kind);
+        Some(id)
+    }
+
+    /// Ask for definition locations at the cursor.
+    pub fn definition(&mut self, path: &Path, language: &str, state: &EditorState) -> Option<u64> {
+        self.send_position_request(
+            "textDocument/definition",
+            PendingKind::Definition,
+            path,
+            language,
+            state,
+            None,
+        )
+    }
+
+    /// Ask for hover documentation at the cursor.
+    pub fn hover(&mut self, path: &Path, language: &str, state: &EditorState) -> Option<u64> {
+        self.send_position_request(
+            "textDocument/hover",
+            PendingKind::Hover,
+            path,
+            language,
+            state,
+            None,
+        )
+    }
+
+    /// Ask for references to the symbol at the cursor.
+    pub fn references(
+        &mut self,
+        path: &Path,
+        language: &str,
+        state: &EditorState,
+        include_declaration: bool,
+    ) -> Option<u64> {
+        self.send_position_request(
+            "textDocument/references",
+            PendingKind::References,
+            path,
+            language,
+            state,
+            Some((
+                "context",
+                json!({ "includeDeclaration": include_declaration }),
+            )),
+        )
+    }
+
+    /// Ask the server to rename the symbol at the cursor to `new_name`.
+    pub fn rename(
+        &mut self,
+        path: &Path,
+        language: &str,
+        state: &EditorState,
+        new_name: &str,
+    ) -> Option<u64> {
+        self.send_position_request(
+            "textDocument/rename",
+            PendingKind::Rename,
+            path,
+            language,
+            state,
+            Some(("newName", Value::String(new_name.into()))),
+        )
+    }
+
+    /// Ask for signature help at the cursor.
+    pub fn signature_help(
+        &mut self,
+        path: &Path,
+        language: &str,
+        state: &EditorState,
+    ) -> Option<u64> {
+        self.send_position_request(
+            "textDocument/signatureHelp",
+            PendingKind::SignatureHelp,
+            path,
+            language,
+            state,
+            None,
+        )
+    }
+
     /// Ask for completions at the cursor of `state` (the document at
     /// `path`). Returns the request id, or None when the server is not
     /// ready or its queue is full. Supersedes any earlier request.
@@ -818,6 +1208,10 @@ impl Client {
                         {
                             events.push(Event::Diagnostics { path, items });
                         }
+                    } else if self.phase == Phase::Initializing
+                        && self.queued_diagnostics.len() < 32
+                    {
+                        self.queued_diagnostics.push(notif);
                     }
                     continue;
                 }
@@ -839,6 +1233,7 @@ impl Client {
                         let count = message["params"]["items"].as_array().map_or(0, Vec::len);
                         Value::Array(vec![Value::Null; count])
                     }
+                    "workspace/applyEdit" => json!({ "applied": false }),
                     _ => Value::Null,
                 };
                 self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
@@ -879,6 +1274,67 @@ impl Client {
                 self.notify("initialized", json!({}));
                 self.phase = Phase::Ready;
                 events.push(Event::Ready);
+                for notif in std::mem::take(&mut self.queued_diagnostics) {
+                    events.push(Event::Indexed);
+                    if let Some((path, items)) = parse_diagnostics(&notif["params"], &self.name) {
+                        events.push(Event::Diagnostics { path, items });
+                    }
+                }
+                continue;
+            }
+            if let Some(kind) = self.pending.remove(&id) {
+                match kind {
+                    PendingKind::Definition => {
+                        let locations =
+                            message.get("result").map_or_else(Vec::new, parse_locations);
+                        events.push(Event::Definition {
+                            request: id,
+                            locations,
+                        });
+                    }
+                    PendingKind::Hover => {
+                        let contents = message
+                            .get("result")
+                            .and_then(|r| r.get("contents"))
+                            .map_or_else(String::new, |c| extract_markup(c, 1200));
+                        events.push(Event::Hover {
+                            request: id,
+                            contents,
+                        });
+                    }
+                    PendingKind::References => {
+                        let locations =
+                            message.get("result").map_or_else(Vec::new, parse_locations);
+                        events.push(Event::References {
+                            request: id,
+                            locations,
+                        });
+                    }
+                    PendingKind::Rename => {
+                        let error = message.get("error").map(|e| {
+                            e.get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("rename rejected")
+                                .to_string()
+                        });
+                        let edit = message.get("result").and_then(parse_workspace_edit);
+                        events.push(Event::Rename {
+                            request: id,
+                            edit,
+                            error,
+                        });
+                    }
+                    PendingKind::SignatureHelp => {
+                        let (signatures, active_signature) = message
+                            .get("result")
+                            .map_or_else(|| (Vec::new(), 0), parse_signature_help);
+                        events.push(Event::SignatureHelp {
+                            request: id,
+                            signatures,
+                            active_signature,
+                        });
+                    }
+                }
                 continue;
             }
             if Some(id) != self.latest {

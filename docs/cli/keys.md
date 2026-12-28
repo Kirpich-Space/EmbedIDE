@@ -14,25 +14,28 @@ the same keys inside the IDE and `Ctrl+K` opens the command palette with every c
 | `Ctrl+]` (`F6`) | move focus on, from any panel including the shell; in a legacy terminal it arrives as Ctrl+5 and is handled the same |
 | `F2` | show / hide the explorer |
 | `F3` | problems (diagnostics, search results); `Enter` jumps to the location |
-| `F4` | cycle the bottom panels (build output, task log, serial, …) |
-| `F6` | cycle focus: editor → explorer → bottom panel → AI → editor |
+| `F4` / `Shift+F4` | cycle the bottom panels forward / backward (Problems, Build Output, Terminal, Tasks, Serial, Debug, Tools, Settings, Help) |
+| `F6` | cycle focus across visible panels: editor → explorer → bottom panel → AI → editor |
 | `Esc` | leave a panel and return to the editor |
 
 ## Global
 
 | Key | Action |
 |---|---|
-| `Ctrl+K` | command palette |
-| `Ctrl+P` | filter explorer entries by name |
+| `Ctrl+K` | command palette (fuzzy match) |
+| `Ctrl+P` | find a file recursively across the project |
+| `Ctrl+F` / `Ctrl+H` / `Ctrl+Shift+F` | find in file / replace in file / project search (pure-Rust fallback when `rg` is absent) |
 | `Ctrl+S` | save |
-| `Ctrl+W` / `Ctrl+Q` | close document / quit (unsaved changes ask first) |
-| `Ctrl+Space` | LSP / word completion popup (Insert mode) |
+| `Ctrl+W` / `Ctrl+Q` | close document / quit (unsaved changes ask first, including dirty binary edits) |
+| `Ctrl+Space` / `Ctrl+E` | LSP / project / keyword / snippet completion popup (Insert mode); `Ctrl+E` cancels popup staying in Insert mode |
+| `gd` / `F12` · `Ctrl+O` | go to definition (LSP with `ProjectIndex` offline fallback) · jump back |
+| `K` · `gr` / `Shift+F12` · `Shift+F6` | hover card · find references · rename symbol (LSP) |
 | `Alt+\` | AI inline suggestion (Insert mode); `Tab` accepts, `Esc` dismisses |
 | `F1` | help |
 | `F5` | build |
 | `F7` | `cargo check` (Cargo projects) |
 | `F8` | cancel the running build, task or AI request |
-| `F9` / `F10` | select target / next document |
+| `F9` / `F10` / `Shift+F10` | select target / next document / previous document (`Ctrl+PageUp`/`Ctrl+PageDown` also switch tabs) |
 
 ## Editor (Vim-style)
 
@@ -67,6 +70,8 @@ Pasted text is inserted literally; it is never run as commands.
 | `:complete` | AI suggestion at the cursor |
 | `:explain` | ask the AI panel to explain the file or selection |
 | `:ai <text>` | send a message to the AI panel |
+| `:s/pat/rep/[g]`, `:%s/pat/rep/[g]` | substitute on the current line / whole buffer (one undo group) |
+| `:set rnu` / `nornu` / `autopairs` / `noautopairs` | toggle relative line numbers / bracket & quote auto-closing |
 | `:mouse` | toggle mouse capture |
 | `:reload`, `:settings`, `:compilers`, `:theme`, `:help` | reload / show configuration, show chosen compilers, cycle theme, help |
 | `:assistant`, `:terminal_restart`, `:hide_*` | any command ID below can be typed after `:` |
@@ -77,7 +82,7 @@ Pasted text is inserted literally; it is never run as commands.
 
 | Where | Keys |
 |---|---|
-| Explorer | `j`/`k` move, `Enter`/`Right` open or expand, `Left` collapse, `n` new file, `Delete` delete, `r` refresh, `Esc` editor |
+| Explorer | `j`/`k` move, `Enter`/`Right` open or expand, `Left` collapse, `n` new file, `N` new directory, `R` rename, `d`/`Delete` delete, `.` toggle dotfiles, `r` refresh, `Esc` editor |
 | Output panels | `j`/`k` scroll, `PgUp`/`PgDn`, `End` follow, `/` filter, `Tab` next panel |
 | Terminal | everything goes to the shell; `Shift+PgUp`/`PgDn`/`Home`/`End` scroll history |
 | Binary view | HEX: arrows / `h j k l` move, `g` goto offset, `/` + `n` search, `+`/`-` bytes per row, `i` edit mode (hex digits replace bytes), `u` / `Ctrl+R` undo / redo, `w` save (asks first), `q` close; `Tab`, `x`, `e`, `d` switch HEX / ELF / disassembly — see [binary files](tui.md#binary-files-hex-elf-and-disassembly) |
@@ -105,13 +110,12 @@ Usable after `:`, in the palette, and as keys in `native.keys` (for example
 
 | Area | IDs |
 |---|---|
-| Panels | `focus_explorer`, `focus_assistant`, `focus_terminal`, `hide_explorer`, `hide_assistant`, `hide_terminal`, `assistant`, `explorer`, `toggle_panel`, `terminal_restart` |
-| Files | `open`, `find`, `reveal`, `refresh`, `new_file`, `new_directory`, `rename`, `delete`, `save`, `close`, `next_document`, `quit` |
-| Build | `build`, `check`, `clean`, `cancel`, `target`, `profile`, `problems`, `search`, `search_ignore_case`, `compilers`, `tools` |
-| Editing | `suggest` (LSP completion), `ai_suggest` (AI suggestion), `lsp_restart`, `labels`, `hex`, `elf`, `disasm`, `close_binary` |
+| Panels | `focus_explorer`, `focus_assistant`, `focus_terminal`, `hide_explorer`, `hide_assistant`, `hide_terminal`, `assistant`, `explorer`, `toggle_panel`, `panel`, `prev_panel`, `terminal_restart` |
+| Files | `open`, `find`, `reveal`, `refresh`, `new_file`, `new_directory`, `rename`, `delete`, `save`, `close`, `next_document`, `prev_document`, `quit` |
+| Build | `build`, `check`, `clean`, `cancel`, `target`, `profile`, `problems`, `search`, `search_ignore_case`, `find_in_file`, `replace_in_file`, `compilers`, `tools` |
+| Editing | `suggest` (completion), `ai_suggest` (AI suggestion), `goto_definition`, `jump_back`, `hover`, `references`, `rename_symbol`, `lsp_restart`, `labels`, `hex`, `elf`, `disasm`, `close_binary` |
 | AI | `assistant`, `explain` |
-| Hardware (explicit only) | `probes`, `flash`, `ports`, `serial_port`, `serial`, `serial_disconnect`, `serial_send`, `serial_pause`, `serial_timestamps`, `serial_clear`, `serial_export`, `debug`, `debug_stop`, `continue`, `interrupt`, `step`, `next`, `breakpoint`, `break_delete`, `backtrace`, `registers` |
+| Hardware (explicit only) | `probes`, `flash`, `ports`, `serial_port`, `serial`, `serial_disconnect`, `serial_send`, `serial_pause`, `serial_timestamps`, `serial_clear`, `serial_export`, `debug`, `debug_qemu`, `debug_stop`, `continue`, `interrupt`, `step`, `next`, `breakpoint`, `break_delete`, `backtrace`, `registers` |
 | Settings | `settings`, `edit_project_config`, `edit_user_config`, `reload`, `theme`, `mouse`, `help`, `palette` |
 
-Allowed chords: `F1`–`F12`, `ctrl+<letter>`, `ctrl+space`, ``alt+\``, `alt+<digit>`,
-`ctrl+alt+<digit>`. Each chord can be bound once.
+Keys can be set in `config.toml` (`[keys]`) or per project in `embedide.json` (`native.keys`). Allowed chords: `F1`–`F12`, `shift+f1`–`shift+f12`, `ctrl+<letter>`, `ctrl+shift+<letter>`, `ctrl+space`, `ctrl+]`, `ctrl+pageup`/`ctrl+pagedown`, ``alt+\``, `alt+<digit>`, `alt+<letter>`, `alt+shift+<letter>`, `ctrl+alt+<digit>`. Each chord can be bound once.

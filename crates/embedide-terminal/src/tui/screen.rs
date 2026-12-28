@@ -1,7 +1,7 @@
 //! Row-diff writer. No source bytes are interpreted as terminal commands.
 use super::layout::Frame;
 pub use super::theme::Theme;
-use super::theme::{ansi256, colors256, paint_color, run_colors, truecolor};
+use super::theme::{ansi256, colors256, paint_color, surface_colors, truecolor};
 use crossterm::{
     cursor::{Hide, MoveTo, SetCursorStyle, Show},
     queue,
@@ -26,6 +26,9 @@ impl Screen {
             return Ok(false);
         }
         self.output.clear();
+        // DEC Mode 2026 synchronized output eliminates tearing on modern terminals;
+        // legacy consoles/TTYs safely ignore it.
+        self.output.extend_from_slice(b"\x1b[?2026h");
         queue!(self.output, Hide)?;
         let resized = self
             .previous
@@ -34,6 +37,8 @@ impl Screen {
         if resized {
             queue!(self.output, Clear(ClearType::All))?;
         }
+        let has_256 = colors256();
+        let has_truecolor = truecolor();
         for (index, row) in frame.rows.iter().enumerate() {
             if !resized && self.previous.as_ref().and_then(|old| old.rows.get(index)) == Some(row) {
                 continue;
@@ -44,61 +49,68 @@ impl Screen {
                 SetAttribute(Attribute::Reset),
                 Clear(ClearType::CurrentLine)
             )?;
+            let mut last_state: Option<(Color, Color, u8)> = None;
             for run in &row.runs {
-                // Text keeps the terminal's own colours (dark) or dark-on-light
-                // (light). Bars, titles and selections ("chrome") use a brand
-                // Carbon/Bone background instead of inverse video, which on a dark
-                // terminal turns into a bright white block. Mono, and
-                // terminals without 256 colours, keep inverse video.
-                let (mut colors, chrome) = run_colors(self.theme, run.selected, colors256());
+                let (mut colors, chrome) =
+                    surface_colors(self.theme, run.surface, run.selected, has_256);
                 if let Some(paint) = run.style {
-                    colors.0 = paint_color(self.theme, paint);
+                    let keep_paint =
+                        run.surface != super::theme::Surface::Brand && (chrome || !run.selected);
+                    if keep_paint {
+                        colors.0 = paint_color(self.theme, paint);
+                    }
                 }
-                // Programs in the integrated terminal keep their own colours
-                // (like syntax colours, in every theme).
                 let cell = run.cell.unwrap_or_default();
                 let degrade = |color| match color {
-                    Color::Rgb { r, g, b } if !truecolor() => Color::AnsiValue(ansi256(r, g, b)),
+                    Color::Rgb { r, g, b } if !has_truecolor => Color::AnsiValue(ansi256(r, g, b)),
                     color => color,
                 };
                 colors.0 = cell.fg.map_or(colors.0, degrade);
                 colors.1 = cell.bg.map_or(colors.1, degrade);
-                queue!(self.output, SetAttribute(Attribute::Reset))?;
-                for (on, attribute) in [
-                    (
-                        (run.selected && !chrome) || cell.inverse,
-                        Attribute::Reverse,
-                    ),
-                    (cell.bold, Attribute::Bold),
-                    (cell.dim, Attribute::Dim),
-                    (cell.italic, Attribute::Italic),
-                    (cell.underline, Attribute::Underlined),
-                ] {
-                    if on {
-                        queue!(self.output, SetAttribute(attribute))?;
+                let reverse = (run.selected && !chrome) || cell.inverse;
+                let bold = run.bold || cell.bold;
+                let underline = run.underline || cell.underline;
+                let flags = u8::from(reverse)
+                    | (u8::from(bold) << 1)
+                    | (u8::from(cell.dim) << 2)
+                    | (u8::from(cell.italic) << 3)
+                    | (u8::from(underline) << 4);
+                let state = (colors.0, colors.1, flags);
+                if last_state != Some(state) {
+                    queue!(self.output, SetAttribute(Attribute::Reset))?;
+                    for (on, attribute) in [
+                        (reverse, Attribute::Reverse),
+                        (bold, Attribute::Bold),
+                        (cell.dim, Attribute::Dim),
+                        (cell.italic, Attribute::Italic),
+                        (underline, Attribute::Underlined),
+                    ] {
+                        if on {
+                            queue!(self.output, SetAttribute(attribute))?;
+                        }
                     }
+                    queue!(
+                        self.output,
+                        SetForegroundColor(colors.0),
+                        SetBackgroundColor(colors.1)
+                    )?;
+                    last_state = Some(state);
                 }
-                queue!(
-                    self.output,
-                    SetForegroundColor(colors.0),
-                    SetBackgroundColor(colors.1),
-                    Print(&run.text)
-                )?;
+                queue!(self.output, Print(&run.text))?;
             }
         }
-        queue!(
-            self.output,
-            SetAttribute(Attribute::Reset),
-            ResetColor,
-            SetCursorStyle::DefaultUserShape
-        )?;
+        queue!(self.output, SetAttribute(Attribute::Reset), ResetColor)?;
         if let Some((x, y)) = frame.cursor {
-            queue!(self.output, MoveTo(x, y), SetCursorStyle::SteadyBar)?;
-            if !frame.insert {
-                queue!(self.output, SetCursorStyle::SteadyBlock)?;
-            }
-            queue!(self.output, Show)?;
+            let shape = if frame.insert {
+                SetCursorStyle::SteadyBar
+            } else {
+                SetCursorStyle::SteadyBlock
+            };
+            queue!(self.output, MoveTo(x, y), shape, Show)?;
+        } else {
+            queue!(self.output, SetCursorStyle::DefaultUserShape)?;
         }
+        self.output.extend_from_slice(b"\x1b[?2026l");
         out.write_all(&self.output)?;
         out.flush()?;
         self.previous = Some(frame.clone());

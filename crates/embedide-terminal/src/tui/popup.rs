@@ -5,8 +5,12 @@
 //! Down/Ctrl+N (or Up/Ctrl+P) selects an item; a manual popup (Ctrl+Space)
 //! selects the first item. Tab or Enter accept the selected item, Esc
 //! closes the popup and stays in Insert mode.
-use super::layout::{self, Row};
-use embedide_editor::completion::{rank, Candidate};
+use super::layout::Row;
+use super::theme::{Paint, Role, Surface};
+use embedide_editor::{
+    completion::{rank, Candidate},
+    syntax::Highlight,
+};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Items listed at once.
@@ -39,6 +43,10 @@ pub struct Popup {
     pub server: Option<String>,
     /// Opened explicitly via Ctrl+Space (keeps first item selected across LSP updates).
     pub manual: bool,
+    /// First visible index in `shown` (updated when rendering).
+    pub scroll_top: usize,
+    /// Buffer revision when the pending request was sent (stale guard).
+    pub doc_rev: u64,
     query: String,
 }
 
@@ -64,6 +72,8 @@ impl Popup {
             incomplete: false,
             server: None,
             manual,
+            scroll_top: 0,
+            doc_rev: 0,
             query: String::new(),
         };
         popup.refilter(query);
@@ -134,10 +144,50 @@ impl Popup {
             .map(|&i| &self.items[i])
     }
 
-    /// Popup lines (items, then a source line) no wider than `max_width`,
-    /// at most `max_rows` lines; returns them and their common width.
+    /// Map a 0-based row offset inside the rendered popup to an index in `shown`.
+    pub fn item_at_row(&self, row: usize, max_items_rows: usize) -> Option<usize> {
+        let first = match self.selected {
+            Some(s) if max_items_rows > 0 && s >= max_items_rows => s + 1 - max_items_rows,
+            _ => self.scroll_top,
+        };
+        let shown_idx = first.checked_add(row)?;
+        (shown_idx < self.shown.len() && row < max_items_rows).then_some(shown_idx)
+    }
+
+    /// Popup lines (items, optional documentation preview, then a source line)
+    /// no wider than `max_width`, at most `max_rows` lines; returns them and their common width.
     pub fn rows(&self, max_rows: usize, max_width: usize) -> (Vec<Row>, usize) {
-        let items_rows = max_rows.saturating_sub(1).min(VISIBLE);
+        let selected_doc = self.chosen().and_then(|c| {
+            let doc = c.documentation.as_deref().unwrap_or("");
+            let sig = c.signature.as_deref().unwrap_or("");
+            if !doc.trim().is_empty() {
+                Some(doc)
+            } else if !sig.trim().is_empty() && sig.trim() != c.detail.trim() {
+                Some(sig)
+            } else {
+                None
+            }
+        });
+        let doc_lines: Vec<String> = if max_rows >= 5 {
+            selected_doc
+                .map(|doc| {
+                    doc.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .take(2)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let doc_extra = if doc_lines.is_empty() {
+            0
+        } else {
+            doc_lines.len() + 1
+        };
+        let items_rows = max_rows.saturating_sub(1 + doc_extra).min(VISIBLE);
         if items_rows == 0 || max_width < 8 {
             return (Vec::new(), 0);
         }
@@ -166,7 +216,15 @@ impl Popup {
             .min(10);
         let detail_w = page
             .iter()
-            .map(|c| c.detail.width())
+            .map(|c| {
+                let sig = c.signature.as_deref().unwrap_or("");
+                let d = if !sig.is_empty() {
+                    sig
+                } else {
+                    c.detail.as_str()
+                };
+                d.width()
+            })
             .max()
             .unwrap_or(0)
             .min(36);
@@ -179,27 +237,116 @@ impl Popup {
         } else {
             "words (local, no types)".into()
         };
-        let footer = format!(" {tag} · {} · ↑↓ Tab/Enter Esc", self.shown.len());
+        let footer = format!(" {tag} · {} · ↑↓ Tab/Enter Ctrl+E", self.shown.len());
         let mut width = 2 + label_w + 1 + kind_w + if detail_w > 0 { 1 + detail_w } else { 0 } + 1;
-        // The source tag always fits: local words must never look semantic.
-        width = width.max(24).max(tag.width() + 2).min(max_width);
+        width = width.max(28).max(tag.width() + 2).min(max_width);
+        let kind_paint = |kind: &str| -> Paint {
+            match kind {
+                "function" | "method" | "constructor" | "macro" => Highlight::Function.into(),
+                "struct" | "class" | "interface" | "enum" | "type" | "module" => {
+                    Highlight::Type.into()
+                }
+                "keyword" | "branch" => Highlight::Keyword.into(),
+                "snippet" => Role::Accent.into(),
+                "constant" | "member" | "label" => Highlight::Constant.into(),
+                "directive" | "instruction" | "register" => Highlight::Preprocessor.into(),
+                _ => Role::Muted.into(),
+            }
+        };
         let mut rows: Vec<Row> = page
             .iter()
             .enumerate()
             .map(|(i, c)| {
                 let selected = self.selected == Some(first + i);
-                let line = format!(
-                    "{}{} {} {}",
-                    if selected { ">" } else { " " },
-                    fit(&c.label, label_w + 1),
-                    fit(&c.kind, kind_w),
-                    c.detail
+                let surface = if selected {
+                    Surface::Selection
+                } else {
+                    Surface::Raised
+                };
+                let mut r = Row::default();
+                let marker = if selected { "▸" } else { " " };
+                r.push_surface(
+                    marker,
+                    surface,
+                    Some(if selected {
+                        Role::Accent.into()
+                    } else {
+                        Role::Muted.into()
+                    }),
+                    selected,
+                    false,
                 );
-                // Selected item: normal video in an inverse popup.
-                layout::label(&fit(&line, width), width, !selected)
+                r.push_surface(&fit(&c.label, label_w + 1), surface, None, selected, false);
+                r.push_surface(" ", surface, None, false, false);
+                r.push_surface(
+                    &fit(&c.kind, kind_w),
+                    surface,
+                    Some(kind_paint(&c.kind)),
+                    false,
+                    false,
+                );
+                let sig = c.signature.as_deref().unwrap_or("");
+                let detail = if !sig.is_empty() {
+                    sig
+                } else {
+                    c.detail.as_str()
+                };
+                let used = 2 + label_w + 1 + kind_w;
+                let rem = width.saturating_sub(used);
+                if rem > 1 && !detail.is_empty() {
+                    r.push_surface(" ", surface, None, false, false);
+                    r.push_surface(
+                        &fit(detail, rem - 1),
+                        surface,
+                        Some(Role::Muted.into()),
+                        false,
+                        false,
+                    );
+                } else if rem > 0 {
+                    r.push_surface(&" ".repeat(rem), surface, None, false, false);
+                }
+                let actual: usize = r
+                    .runs
+                    .iter()
+                    .map(|run| UnicodeWidthStr::width(run.text.as_str()))
+                    .sum();
+                if actual < width {
+                    r.push_surface(&" ".repeat(width - actual), surface, None, false, false);
+                }
+                r
             })
             .collect();
-        rows.push(layout::label(&fit(&footer, width), width, true));
+        if !doc_lines.is_empty() {
+            let mut sep = Row::default();
+            sep.push_surface(
+                &"─".repeat(width),
+                Surface::Panel,
+                Some(Role::Muted.into()),
+                false,
+                false,
+            );
+            rows.push(sep);
+            for line in doc_lines {
+                let mut r = Row::default();
+                r.push_surface(
+                    &fit(&format!(" {line}"), width),
+                    Surface::Panel,
+                    Some(Role::Muted.into()),
+                    false,
+                    false,
+                );
+                rows.push(r);
+            }
+        }
+        let mut frow = Row::default();
+        frow.push_surface(
+            &fit(&footer, width),
+            Surface::Panel,
+            Some(Role::Accent.into()),
+            false,
+            false,
+        );
+        rows.push(frow);
         (rows, width)
     }
 }
@@ -233,7 +380,15 @@ pub fn overlay(row: &Row, col: usize, piece: &Row, width: usize) -> Row {
     let mut pos = 0; // cell position in `row`
     let insert = |out: &mut Row| {
         for run in &piece.runs {
-            out.push_attrs(&run.text, run.selected, run.style, run.cell);
+            out.push_full(
+                &run.text,
+                run.selected,
+                run.style,
+                run.surface,
+                run.bold,
+                run.underline,
+                run.cell,
+            );
         }
     };
     for run in &row.runs {
@@ -247,10 +402,13 @@ pub fn overlay(row: &Row, col: usize, piece: &Row, width: usize) -> Row {
             }
             if !inserted {
                 text.push_str(&" ".repeat(col.saturating_sub(from)));
-                out.push_attrs(
+                out.push_full(
                     &std::mem::take(&mut text),
                     run.selected,
                     run.style,
+                    run.surface,
+                    run.bold,
+                    run.underline,
                     run.cell,
                 );
                 insert(&mut out);
@@ -260,7 +418,15 @@ pub fn overlay(row: &Row, col: usize, piece: &Row, width: usize) -> Row {
                 text.push_str(&" ".repeat(to - end.max(from)));
             }
         }
-        out.push_attrs(&text, run.selected, run.style, run.cell);
+        out.push_full(
+            &text,
+            run.selected,
+            run.style,
+            run.surface,
+            run.bold,
+            run.underline,
+            run.cell,
+        );
     }
     if !inserted {
         out.push(&" ".repeat(col.saturating_sub(pos)), false);

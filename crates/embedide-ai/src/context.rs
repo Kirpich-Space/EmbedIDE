@@ -215,6 +215,109 @@ pub fn gather(
     Ok(ctx)
 }
 
+/// Structured engineering facts attached on explicit request (`--with-elf`, `--with-index`, `--with-diagnostics`).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EngineeringEvidence {
+    /// ELF binary metrics, Flash/RAM footprint, ABI and DWARF summary.
+    pub elf_summary: Option<String>,
+    /// Incremental project index summary (files, roles, linker scripts, SVDs).
+    pub index_summary: Option<String>,
+    /// Recent structured compiler/linker diagnostics.
+    pub diagnostics_summary: Option<String>,
+    /// Target MCU metadata and explicit verification disclaimers.
+    pub hardware_summary: Option<String>,
+}
+
+/// Redact credential patterns from untrusted engineering output before formatting prompts.
+pub fn redact_evidence(text: &str) -> String {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let upper = line.to_ascii_uppercase();
+        if upper.contains("BEGIN PRIVATE KEY") || upper.contains("BEGIN RSA PRIVATE KEY") {
+            out.push("<redacted private key line>".into());
+            continue;
+        }
+        let mut clean_line = line.to_string();
+        for prefix in ["sk-", "ghp_", "AIza", "Bearer "] {
+            while let Some(pos) = clean_line.find(prefix) {
+                let tail = clean_line[pos + prefix.len()..]
+                    .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                    .map(|off| pos + prefix.len() + off)
+                    .unwrap_or(clean_line.len());
+                clean_line.replace_range(pos..tail, "<redacted>");
+            }
+        }
+        let words: Vec<String> = clean_line
+            .split(' ')
+            .map(|tok| {
+                if let Some((lhs, _)) = tok.split_once('=') {
+                    let key = lhs
+                        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .to_ascii_uppercase();
+                    if key.ends_with("_KEY")
+                        || key.ends_with("_TOKEN")
+                        || key.ends_with("_SECRET")
+                        || key.ends_with("_PASSWORD")
+                        || matches!(key.as_str(), "TOKEN" | "SECRET" | "API_KEY" | "PASSWORD")
+                    {
+                        return format!("{lhs}=<redacted>");
+                    }
+                }
+                tok.to_string()
+            })
+            .collect();
+        out.push(words.join(" "));
+    }
+    out.join("\n")
+}
+
+/// Render redacted engineering evidence inside `<engineering-evidence>` tags bounded to `max_bytes`.
+pub fn format_evidence_block(ev: &EngineeringEvidence, max_bytes: usize) -> String {
+    let mut body = String::from("<engineering-evidence>\n");
+    for (tag, val) in [
+        ("hardware", ev.hardware_summary.as_deref()),
+        ("elf", ev.elf_summary.as_deref()),
+        ("index", ev.index_summary.as_deref()),
+        ("diagnostics", ev.diagnostics_summary.as_deref()),
+    ] {
+        if let Some(raw) = val {
+            let clean = redact_evidence(raw);
+            if !clean.trim().is_empty() {
+                body.push_str(&format!("[{tag}]\n{}\n", clean.trim()));
+            }
+        }
+    }
+    body.push_str("</engineering-evidence>\n");
+    if body.len() <= max_bytes {
+        return body;
+    }
+    let footer = "\n...(truncated)\n</engineering-evidence>\n";
+    let cap = max_bytes.saturating_sub(footer.len());
+    let mut take = body.len().min(cap);
+    while take > 0 && !body.is_char_boundary(take) {
+        take -= 1;
+    }
+    let mut clipped = body[..take].to_string();
+    clipped.push_str(footer);
+    clipped
+}
+
+/// Append a preformatted evidence block to a prompt [`Context`].
+pub fn append_evidence(ctx: &mut Context, label: &str, block: &str) {
+    if block.trim().is_empty() {
+        return;
+    }
+    ctx.text.push_str(block);
+    if !ctx.text.ends_with('\n') {
+        ctx.text.push('\n');
+    }
+    ctx.files.push(ContextFile {
+        path: label.to_string(),
+        bytes: block.len(),
+        truncated: false,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +370,30 @@ mod tests {
         assert_eq!(c.refused.len(), 4);
         assert!(!c.text.contains("TOKEN"));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn evidence_formats_bounds_and_redacts_secrets() {
+        let ev = EngineeringEvidence {
+            hardware_summary: Some("board=stm32f407vg hardware_verified=false".into()),
+            elf_summary: Some("entry=0x8000000 API_KEY=supersecret123 sk-ant-xyz999".into()),
+            index_summary: Some("scanned=42".into()),
+            diagnostics_summary: Some("main.c:3:1: error: missing semicolon".into()),
+        };
+        let block = format_evidence_block(&ev, 8192);
+        assert!(block.contains("<engineering-evidence>"));
+        assert!(block.contains("board=stm32f407vg"));
+        assert!(!block.contains("supersecret123"));
+        assert!(!block.contains("sk-ant-xyz999"));
+        assert!(block.contains("<redacted>"));
+
+        let small = format_evidence_block(&ev, 80);
+        assert!(small.len() <= 90);
+        assert!(small.contains("</engineering-evidence>"));
+
+        let mut ctx = Context::default();
+        append_evidence(&mut ctx, "embed://evidence", &block);
+        assert_eq!(ctx.files.len(), 1);
+        assert!(ctx.text.contains("scanned=42"));
     }
 }

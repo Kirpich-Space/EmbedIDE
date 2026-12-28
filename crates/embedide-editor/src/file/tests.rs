@@ -30,7 +30,7 @@ fn staging_error_cleans_up_without_touching_the_source() {
     let source = directory.0.join("source.c");
     fs::write(&source, "original").unwrap();
     let fail = || -> io::Result<()> {
-        let (_temporary, mut file) = Temporary::create(&directory.0)?;
+        let (_temporary, mut file) = Temporary::create(&directory.0, true)?;
         file.write_all(b"partial replacement")?;
         Err(io::Error::new(
             io::ErrorKind::WriteZero,
@@ -59,7 +59,7 @@ fn reserving_a_temporary_never_truncates_an_existing_entry() {
 fn temporary_contents_are_private_before_source_permissions_are_applied() {
     use std::os::unix::fs::PermissionsExt;
     let directory = Directory::new();
-    let (temporary, mut file) = Temporary::create(&directory.0).unwrap();
+    let (temporary, mut file) = Temporary::create(&directory.0, true).unwrap();
     file.write_all(b"private source").unwrap();
     assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
     drop(file);

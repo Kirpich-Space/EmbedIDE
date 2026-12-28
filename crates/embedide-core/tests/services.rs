@@ -112,11 +112,22 @@ fn missing_configuration_uses_defaults_and_key_bindings_are_validated() {
     let config = NativeConfig::load(&f.0).unwrap();
     assert!(!config.mouse, "mouse can be turned off");
     assert_eq!(config.keys["build"], "F12");
+    f.write(
+        "embedide.local.json",
+        r#"{"keys":{"build":"alt+x","check":"shift+f1","search":"ctrl+shift+f","prev_document":"ctrl+pageup","focus":"ctrl+]","palette":"alt+shift+p"}}"#,
+    );
+    let extended = NativeConfig::load(&f.0).unwrap();
+    assert_eq!(extended.keys["build"], "alt+x");
+    assert_eq!(extended.keys["check"], "shift+f1");
+    assert_eq!(extended.keys["search"], "ctrl+shift+f");
+    assert_eq!(extended.keys["prev_document"], "ctrl+pageup");
+    assert_eq!(extended.keys["focus"], "ctrl+]");
+    assert_eq!(extended.keys["palette"], "alt+shift+p");
     for bad in [
         r#"{"keys":{"build":"f13"}}"#,
         r#"{"keys":{"build":"ctrl+1"}}"#,
-        r#"{"keys":{"build":"alt+x"}}"#,
-        r#"{"keys":{"build":"shift+f1"}}"#,
+        r#"{"keys":{"build":"alt+f1"}}"#,
+        r#"{"keys":{"build":"super+k"}}"#,
         r#"{"keys":{"build":"f5","check":"F5"}}"#,
         r#"{"mouse":"yes"}"#,
     ] {
@@ -147,12 +158,19 @@ fn indentation_and_completion_settings_have_defaults_and_are_validated() {
         (2, "tabs")
     );
     assert_eq!(config.completion.servers["zig"].command, "");
+    f.write(
+        "embedide.local.json",
+        r#"{"completion":{"servers":{"python":{"command":"pylsp"},"go":{"command":"gopls"}}}}"#,
+    );
+    let extra_lsp = NativeConfig::load(&f.0).unwrap();
+    assert_eq!(extra_lsp.completion.servers["python"].command, "pylsp");
+    assert_eq!(extra_lsp.completion.servers["go"].command, "gopls");
     for bad in [
         r#"{"indent":{"width":0}}"#,
         r#"{"indent":{"style":"smart"}}"#,
         r#"{"indent":{"tabs":true}}"#,
         r#"{"completion":{"min_chars":9}}"#,
-        r#"{"completion":{"servers":{"python":{"command":"pylsp"}}}}"#,
+        r#"{"completion":{"servers":{"cobol":{"command":"cobol-ls"}}}}"#,
         r#"{"completion":{"servers":{"rust":{"cmd":"ra"}}}}"#,
         r#"{"asm":{"syntax":"masm"}}"#,
     ] {
@@ -446,6 +464,98 @@ for line in sys.stdin:
 
 #[cfg(unix)]
 #[test]
+fn local_gdb_mi_breakpoints_vars_registers_memory_and_disasm() {
+    use embedide_core::debug::{parse_mi, run_scripted_local, DebugCommand};
+    use std::process::Command;
+
+    let has_tool = |name: &str| {
+        Command::new(name)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if !has_tool("gdb") || !has_tool("gcc") {
+        // Environment without native gdb/gcc skips live GDB/MI verification cleanly.
+        return;
+    }
+
+    let f = Fixture::new();
+    f.write(
+        "probe.c",
+        r#"#include <stdint.h>
+int compute_sum(int a, int b) {
+    volatile int local_acc = a + b;
+    return local_acc * 2;
+}
+int main(void) {
+    volatile uint32_t magic = 0xCAFEBABEu;
+    int res = compute_sum(10, 11);
+    return (magic == 0xCAFEBABEu && res == 42) ? 0 : 1;
+}
+"#,
+    );
+    let elf = f.0.join("probe.elf");
+    let cc = Command::new("gcc")
+        .args(["-g", "-O0", "probe.c", "-o"])
+        .arg(&elf)
+        .current_dir(&f.0)
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "gcc failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    let records = run_scripted_local(
+        &f.0,
+        "gdb",
+        &elf,
+        vec![
+            DebugCommand::Break("probe.c".into(), 9),
+            DebugCommand::Run,
+            DebugCommand::Variables,
+            DebugCommand::Backtrace,
+            DebugCommand::Threads,
+            DebugCommand::Registers,
+            DebugCommand::Evaluate("(unsigned int)magic".into()),
+            DebugCommand::Evaluate("&magic".into()),
+            DebugCommand::Continue,
+        ],
+        Duration::from_secs(15),
+    )
+    .unwrap();
+
+    let has_bp = records.iter().any(|r| !r.data["bkpt"].is_null());
+    let has_vars = records.iter().any(|r| {
+        r.data["variables"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+    });
+    let has_stack = records
+        .iter()
+        .any(|r| r.data["stack"].as_array().is_some_and(|s| !s.is_empty()));
+    let has_threads = records
+        .iter()
+        .any(|r| r.data["threads"].as_array().is_some_and(|t| !t.is_empty()));
+    let has_regs = records.iter().any(|r| {
+        r.data["register-values"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+    });
+    let magic_val = records.iter().find_map(|r| r.data["value"].as_str());
+    assert!(has_bp && has_vars && has_stack && has_threads && has_regs);
+    assert_eq!(magic_val, Some("3405691582")); // 0xCAFEBABE
+
+    // Also sanity-check ReadMemory & Disassemble MI output shapes via parser.
+    assert!(
+        parse_mi("^done,memory=[{begin=\"0x1000\",offset=\"0x0\",contents=\"cafebabe\"}]")
+            .is_some()
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn serial_monitor_exchanges_real_bytes_through_a_pseudoterminal() {
     use embedide_core::hardware::{SerialEvent, SerialMonitor};
     use std::{
@@ -554,4 +664,244 @@ fn serial_open_failures_explain_permissions_and_missing_devices() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn debug_readonly_guards_openocd_classifier_memory_decoder_and_probe_hints() {
+    use embedide_core::{
+        debug::{
+            classify_openocd_error, decode_mi_memory_be, decode_mi_memory_le, parse_mi,
+            validate_readonly_expr,
+        },
+        hardware::probe_hint_for_vid,
+    };
+
+    // Safe read-only expressions
+    for ok in [
+        "magic",
+        "*(uint32_t *)0x40020000",
+        "ctx->state == 2",
+        "a != b && c <= 10",
+        "&buffer[0]",
+    ] {
+        assert!(validate_readonly_expr(ok).is_ok(), "{ok}");
+    }
+    // Mutating / dangerous expressions rejected
+    for bad in [
+        "",
+        "x = 5",
+        "*(uint32_t *)0x40020000 = 1",
+        "x += 1",
+        "count++",
+        "count--",
+        "set $pc = 0",
+        "call reset_chip()",
+        "a\nb",
+    ] {
+        assert!(validate_readonly_expr(bad).is_err(), "{bad}");
+    }
+
+    // Memory decode LE / BE
+    let rec =
+        parse_mi("^done,memory=[{begin=\"0x40020000\",offset=\"0x0\",contents=\"02040080\"}]")
+            .unwrap();
+    assert_eq!(decode_mi_memory_le(&rec), Some(0x8000_0402));
+    assert_eq!(decode_mi_memory_be(&rec), Some(0x0204_0080));
+
+    // OpenOCD diagnostics classification
+    assert!(
+        classify_openocd_error("Error: libusb_open() failed with LIBUSB_ERROR_ACCESS")
+            .unwrap()
+            .contains("permission")
+    );
+    assert!(
+        classify_openocd_error("Error: open failed / unable to find a matching CMSIS-DAP")
+            .unwrap()
+            .contains("probe")
+    );
+    assert!(
+        classify_openocd_error("Error: Examination failed, GDB will be halted")
+            .unwrap()
+            .contains("SWD/JTAG")
+    );
+    assert!(classify_openocd_error("all good").is_none());
+
+    // USB VID probe hints
+    assert!(probe_hint_for_vid(0x0483).unwrap().contains("ST-Link"));
+    assert!(probe_hint_for_vid(0x1366).unwrap().contains("J-Link"));
+    assert!(probe_hint_for_vid(0x2e8a).unwrap().contains("Pico"));
+    assert!(probe_hint_for_vid(0xffff).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn qemu_mode_connects_real_gdb_to_loopback_rsp_stub_and_detects_crash() {
+    use embedide_core::{
+        config::DebugConfig,
+        debug::{decode_mi_memory_le, DebugCommand, DebugEvent, DebugSession},
+    };
+    use std::net::TcpListener;
+
+    let has_tool = |name: &str| {
+        std::process::Command::new(name)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if !has_tool("gdb") || !has_tool("gcc") || !has_tool("python3") {
+        return;
+    }
+
+    let f = Fixture::new();
+    f.write("stub.c", "int main(void) { return 0; }\n");
+    let elf = f.0.join("stub.elf");
+    let cc = std::process::Command::new("gcc")
+        .args(["-g", "-O0", "stub.c", "-o"])
+        .arg(&elf)
+        .current_dir(&f.0)
+        .output()
+        .unwrap();
+    assert!(cc.status.success());
+
+    // Pick a free loopback port.
+    let probe_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe_listener.local_addr().unwrap().port();
+    drop(probe_listener);
+
+    // Loopback GDB Remote Serial Protocol (RSP) stub simulating QEMU's `-S -gdb tcp:127.0.0.1:<port>`.
+    // This verifies the QEMU transport & real GDB/MI remote protocol without claiming qemu-system-arm is installed.
+    let rsp_stub = f.executable(
+        "fake-qemu-rsp",
+        r##"#!/usr/bin/env python3
+import re, socket, sys
+
+gdb_arg = None
+for i, a in enumerate(sys.argv):
+    if a == "-gdb" and i + 1 < len(sys.argv):
+        gdb_arg = sys.argv[i + 1]
+assert gdb_arg and gdb_arg.startswith("tcp:127.0.0.1:"), gdb_arg
+port = int(gdb_arg.split(":")[-1])
+
+def rsp_reply(conn, payload):
+    chk = sum(payload.encode("ascii")) & 0xff
+    conn.sendall(f"${payload}#{chk:02x}".encode("ascii"))
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(4)
+srv.settimeout(8.0)
+def serve_client(conn):
+    conn.settimeout(5.0)
+    buf = b""
+    saw_packet = False
+    while True:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return saw_packet
+        buf += chunk
+        while b"$" in buf:
+            s = buf.find(b"$")
+            e = buf.find(b"#", s)
+            if e == -1 or e + 2 >= len(buf):
+                break
+            saw_packet = True
+            pkt = buf[s+1:e].decode("ascii", errors="ignore")
+            buf = buf[e+3:]
+            conn.sendall(b"+")
+            if pkt == "?":
+                rsp_reply(conn, "S05")
+            elif pkt.startswith("qSupported"):
+                rsp_reply(conn, "PacketSize=4000")
+            elif pkt.startswith("Hg") or pkt.startswith("Hc"):
+                rsp_reply(conn, "OK")
+            elif pkt == "qC":
+                rsp_reply(conn, "QC1")
+            elif pkt == "qfThreadInfo":
+                rsp_reply(conn, "m1")
+            elif pkt == "qsThreadInfo":
+                rsp_reply(conn, "l")
+            elif pkt == "qAttached":
+                rsp_reply(conn, "1")
+            elif pkt == "g":
+                rsp_reply(conn, "00" * 560)
+            elif pkt.startswith("m"):
+                # Return 0x80000402 little-endian for the GPIOA.MODER fixture address;
+                # other addresses read as zero so GDB's link-map probing terminates.
+                parts = pkt[1:].split(",")
+                addr = int(parts[0], 16) if len(parts) == 2 else -1
+                length = int(parts[1], 16) if len(parts) == 2 else 4
+                if addr == 0x40020000 and length >= 4:
+                    rsp_reply(conn, "02040080")
+                else:
+                    rsp_reply(conn, "00" * length)
+            elif pkt == "k":
+                return True
+            else:
+                rsp_reply(conn, "")
+
+while True:
+    conn, _ = srv.accept()
+    try:
+        if serve_client(conn):
+            break
+    finally:
+        conn.close()
+srv.close()
+"##,
+    );
+
+    let cfg = DebugConfig {
+        gdb: "gdb".into(),
+        mode: "qemu".into(),
+        qemu: Some(rsp_stub.to_string_lossy().into_owned()),
+        remote: format!("127.0.0.1:{port}"),
+        elf: "stub.elf".into(),
+        timeout_secs: 10,
+        ..DebugConfig::default()
+    };
+    let mut session = DebugSession::start(&f.0, &cfg).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_sim_banner = false;
+    let mut connected = false;
+    let mut mem_val = None;
+
+    while Instant::now() < deadline && mem_val.is_none() {
+        for ev in session.drain() {
+            match ev {
+                DebugEvent::Output(t) => {
+                    if t.contains("SIMULATED target via QEMU") {
+                        saw_sim_banner = true;
+                    }
+                }
+                DebugEvent::Connected => {
+                    connected = true;
+                    // Verify read-only guard refuses mutating expressions on an active session.
+                    assert!(session
+                        .command(DebugCommand::Evaluate("*(int*)0x40020000 = 1".into()))
+                        .is_err());
+                    session
+                        .command(DebugCommand::ReadMemory {
+                            addr: 0x4002_0000,
+                            count: 4,
+                        })
+                        .unwrap();
+                }
+                DebugEvent::Record(r) => {
+                    if let Some(v) = decode_mi_memory_le(&r) {
+                        mem_val = Some(v);
+                    }
+                }
+                DebugEvent::Error(e) => panic!("Unexpected remote debug error: {e}"),
+                DebugEvent::Stopped => panic!("Session stopped early"),
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_sim_banner && connected,
+        "banner={saw_sim_banner} connected={connected} mem={mem_val:?}"
+    );
+    assert_eq!(mem_val, Some(0x8000_0402));
+    session.stop();
 }

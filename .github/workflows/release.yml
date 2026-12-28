@@ -52,6 +52,10 @@ jobs:
         run: |
           bin=target/${{ matrix.target }}/release/embed
           "$bin" --version | grep -F "${{ steps.version.outputs.version }}"
+          "$bin" doctor --json >/dev/null
+          "$bin" targets --json >/dev/null
+          "$bin" binary --help >/dev/null
+          "$bin" svd --help >/dev/null
       - name: Package
         run: |
           name=embed-${{ steps.version.outputs.version }}-${{ matrix.target }}
@@ -80,8 +84,24 @@ jobs:
           pattern: archive-*
           merge-multiple: true
           path: dist
-      - name: Checksums
-        run: cd dist && sha256sum *.tar.gz | tee SHA256SUMS
+      - name: Checksums and release manifest
+        run: |
+          cd dist
+          sha256sum *.tar.gz | tee SHA256SUMS
+          python3 -c '
+          import hashlib, json, os, pathlib
+          artifacts = []
+          for p in sorted(pathlib.Path(".").glob("*.tar.gz")):
+              h = hashlib.sha256(p.read_bytes()).hexdigest()
+              artifacts.append({"file": p.name, "bytes": p.stat().st_size, "sha256": h})
+          manifest = {
+              "schema": 1,
+              "tag": os.environ.get("GITHUB_REF_NAME", ""),
+              "commit": os.environ.get("GITHUB_SHA", ""),
+              "artifacts": artifacts,
+          }
+          pathlib.Path("release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          '
       - name: Create or update the release
         env:
           GH_TOKEN: ${{ github.token }}

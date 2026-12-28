@@ -5,92 +5,100 @@ frontend-independent crates, so another frontend (a future native GUI) can reuse
 
 ```text
                          embed (embedide-cli)
-                 subcommands, JSON envelopes, `embed` IDE launcher
+         subcommands (cmd_binary, cmd_embed, cmd_ai), JSON envelopes,
+         KAIC schema:2 context contract, `embed` TUI launcher
                                   │
         ┌─────────────────────────┼───────────────────────────┐
  embedide-terminal           embedide-build                 embedide-ai
  TUI: panels, keys,          prepare → plan → run:          providers, CLI backends,
- theme, PTY terminal         native / Make / CMake /        agent runtime, policy,
-        │                    Cargo / Zig                    skills, completion engine
+ theme, PTY terminal,        native / Make / CMake /        agent runtime, policy,
+ binview, live SVD/Debug     Cargo / Zig, tasks DAG         skills, completion, context
         │                           │                            │
  embedide-editor             embedide-toolchains          embedide-workspace
  piece table, undo,          discover / select            embedide.toml, config.toml,
- Vim input, syntax,          compilers (installs          templates, atomic writes
- indent, completion          nothing)
+ Vim input, syntax,          compilers & rustup targets   templates (Cortex-M/RV32/AVR),
+ indent, completion          (installs nothing)           atomic writes
         │
- embedide-core ── processes, LSP client, diagnostics, ELF/HEX/disassembly,
-                  explorer, serial, GDB/MI, native config
+ embedide-core ── processes, LSP client, diagnostics, ELF/HEX/DWARF/disassembly,
+                  binintel (Flash/RAM/ABI/diff/vector validation), index (incremental
+                  FNV-1a graph), svd (CMSIS-SVD bitfields), explorer, serial, GDB/MI
  embedide-project ── project discovery, legacy embedide.json compatibility
 ```
 
-## Crates
+## Crates & Key Modules
 
-| Crate | Responsibility | Notes |
+| Crate | Responsibility | Notable Modules |
 |---|---|---|
-| `embedide-editor` | UTF-8 piece-table buffer with bounded undo, Vim-style input parser (`Key` → `Action`), executor, syntax lexers and incremental highlighter, indentation, completion ranking, assembly dialects | no I/O, no terminal types; offsets are bytes on scalar boundaries |
-| `embedide-core` | cancellable processes (own process group, no shell), LSP client, diagnostics parsers (GCC/Clang/rustc/NASM/GAS), paged binary file and ELF reader, objdump wrapper, explorer, serial, GDB/MI, `NativeConfig` | shared by CLI and TUI |
-| `embedide-workspace` | `embedide.toml` manifest, user `config.toml` (including `[ai]`), project templates, atomic file writes | unknown project metadata is preserved |
-| `embedide-toolchains` | detection, versions, targets and selection of compilers; optional checksum-pinned downloads from the user's config | downloads only entries the user wrote (or built-in pinned ones) |
-| `embedide-build` | turns project + profile + toolchain choice into a reviewable plan, then runs it | no shell; process-group cancel; incremental via depfiles |
-| `embedide-ai` | provider wire formats, Claude Code / Codex CLI backends, agent runtime and permission rules, snapshots, skills, inline completion engine | credentials never read from CLI config |
-| `embedide-terminal` | the full-screen TUI (crossterm, vt100 + portable-pty for the terminal panel) and the line/batch editor frontends | thin adapter over the crates above |
-| `embedide-cli` | `embed` binary: clap subcommands, `--json` envelopes, serial bridge | |
+| `embedide-editor` | UTF-8 piece-table buffer with bounded undo (`begin_group`/`finish_group`/`substitute`/`replace_keep_group`), Vim-style input parser (`Key` → `Action`, `IdeAction::{GotoDefinition, References, Hover, JumpBack}`), executor, pure-Rust incremental syntax lexers (C/C++, Rust, Zig, Fortran, Python, Go, Assembly, Makefile, LinkerScript, R, Shell, TOML), indentation & opt-in `auto_pairs`, completion ranking | no I/O, no terminal types; offsets are bytes on scalar boundaries |
+| `embedide-core` | cancellable processes (own process group, no shell), LSP client (`definition`, `hover`, `references`, `rename`, `signature_help`, `cancel_latest`, buffered early diagnostics, `pyright`/`basedpyright`/`pylsp`/`gopls` defaults), diagnostics parsers (GCC/Clang/rustc/Go/Python/gfortran/NASM/GAS/ld/ld.lld/make, ANSI strip), ELF/HEX/disassembly, binary intelligence, incremental index, CMSIS-SVD parser, explorer, serial (`dtyU*`/`cuaU*`/`com*` discovery), GDB/MI, `NativeConfig` | `elf.rs` (`Relocation::kind_name`, `DwarfSummary`, `inspect_dwarf`), `binintel.rs` (`validate_firmware`, `VectorTableCheck`, `LinkerMapInfo.discarded_sections`, `find_project_root_for_binary`), `index.rs` (FNV-1a `content_hash`, 1.5 s same-second re-hash, PID + `AtomicU64` temp saves, BFS impact), `svd.rs` (`SvdDevice::decode_address`, cyclic `derivedFrom` guard), `debug.rs` (`validate_readonly_expr`, `decode_mi_memory_le`/`be`, `classify_openocd_error`, unquoted `-target-select remote`), `hardware.rs` (`probe_hint_for_vid`, `SerialPortEntry.probe_hint`, BSD/Hurd serial discovery) |
+| `embedide-workspace` | `embedide.toml` manifest (`ManifestDebug`), user `config.toml` (`[ai]`, `[keys]`, `relative_line_numbers`, `auto_pairs`), project templates, atomic file writes | `templates.rs` (`ENTRY(Reset_Handler)`, `-Wl,-e`, `.weak` startup, `c-cortex-m`, `rust-cortex-m`, `c-riscv`, `c-avr`, `zig-cc` targets); unknown project metadata preserved |
+| `embedide-toolchains` | detection, versions, targets and selection of compilers, binutils, debuggers, QEMU, LSPs, `rustup_targets()`, Hurd host triples, and OS package hints (`pacman`, `apt`, `dnf`, `xbps`, `apk`, `pkg`, `pkgin`, `pkg_add`) | installs nothing automatically |
+| `embedide-build` | turns project + profile + toolchain choice into a reviewable plan, runs parallel native builds (`--jobs N`), incremental depfiles, POSIX `CC`/`CXX`/`FC =` Makefiles, target-aware NASM formats, and task DAGs | `tasks.rs` (fail-fast dependency execution, `hardware = true` gate) |
+| `embedide-ai` | provider wire formats, Claude Code / Codex CLI backends, agent runtime and permission rules, snapshots, skills, inline completion engine, bounded evidence context | `context.rs` (secret redaction & size bounds), `agent/policy.rs` (`embed serial ports` as `CommandClass::Read`, `--confirm-hardware` gated) |
+| `embedide-terminal` | full-screen TUI (crossterm, vt100 + portable-pty, DEC Mode 2026 synchronized output, Carbon Max / Bone Max theme tokens) and line/batch editor frontends | `tui/workspace.rs` (LSP nav/hover/sig/rename + `ProjectIndex` fallback, fuzzy `Ctrl+K`, recursive `Ctrl+P`, fallback project search, `debug_qemu`, clickable tabs/panels, live SVD/Debug `:svd`, `:periph`, `:reg`, `:eval`, `:debug-restart`), `tui/binview.rs` (`[5] memory`, `[6] relocs`) |
+| `embedide-cli` | `embed` binary: clap subcommands, `--json` envelopes, serial bridge | `cmd_binary.rs` (`embed binary inspect --validate --ld --abi --startup`, `size`, `diff`), `cmd_embed.rs` (`svd`, `index`, `task`, `debug`, `serial ports`, `context`) |
 | `embedide-project` | non-destructive project discovery and legacy `embedide.json` support | |
 
 Workspace policy: `unsafe_code = "forbid"`, `missing_docs = "warn"`, Rust 1.85+.
 
-## The TUI
+## The TUI & Live SVD / Debugging Integration
 
-`tui/workspace.rs` owns the application state and key routing. One event loop: poll terminal events
-(20–50 ms), handle them, `tick()` to collect results from background services, redraw only when
-something changed (the screen writer diffs frames and sends only changed cells).
+`tui/workspace.rs` owns the application state and key routing. One event loop polls terminal events
+(20–50 ms), handles input, collects background results in `tick()`, and redraws only changed cells.
 
 Key routing order: panel chords → dialogs → completion popup → global shortcuts → focused panel
-(terminal passes keys through; AI panel; explorer; output panels; editor). The editor branch lets an
-AI ghost suggestion take `Tab`/`Esc` first, then the Vim input.
+(terminal passes keys through; AI panel; explorer; output panels; editor). `Ctrl-Q` exits cleanly
+and restores terminal modes (`\x1b[?25h`, `\x1b[?1049l`, `\x1b[?2004l`).
 
-Background services run on threads and report through channels, never blocking the loop:
-builds (`ProcessTask`), LSP servers, the terminal PTY, serial, the AI worker (chat, agent, inline
-engine, backend checks). `Drop`/shutdown stops all of them, including child process groups.
+`Panel::Debug` integrates GDB/MI with optional CMSIS-SVD register decoding:
+- `:svd <path>` loads and validates a bounded CMSIS-SVD XML file.
+- `:periph <name>` lists registers for a peripheral with offsets and addresses.
+- `:reg <PERIPH.REG|0xADDR>` issues a read-only `ReadMemory` request and auto-decodes bitfields when GDB is active, or prints the static SVD layout offline.
+- `:eval <expr>` enforces `validate_readonly_expr()` before sending `-data-evaluate-expression`.
+- `:debug-restart` requires explicit confirmation before restarting a session.
 
-## AI and agents
+Background services run on threads and report through channels: builds (`ProcessTask`), LSP servers,
+terminal PTY, serial monitor, GDB/MI (`DebugSession`), and the AI worker. `Drop`/shutdown stops all
+children and process groups; `DebugSession::stop()` sends `-gdb-exit` before fallback termination.
 
-```text
- AI panel ──► Assistant ──► chat / edit / complete ──► Backend (HTTP API | Claude Code CLI | Codex CLI)
-                  │
-                  └──► agent::Session::run(task, Host, Cancel)
-                          ├─ Snapshot (before) ─────────────► changes / diff / revert (after)
-                          ├─ Claude Code: stream-json host protocol; each can_use_tool request
-                          │     → Rules (policy) → allow | ask the user via Host | deny
-                          ├─ Codex: `exec --json` in its sandbox; plan → approve → resume
-                          └─ events (steps, commands, files, denials) → Host → panel
-```
+## KAIC Engineering Context Contract (`embed context`, `schema: 2`)
 
-- The permission rules (`agent/policy.rs`) parse shell commands without running a shell and ask when
-  unsure; they only narrow what the CLI allows and never pass bypass flags.
-- Skills (`skills.rs`) are discovered by frontmatter, loaded on demand, and quoted into the task;
-  built-in ones are EmbedIDE's own text, file skills are untrusted and never reach the rules.
-- Child CLIs run in their own process group with a scrubbed environment (no parent-session variables,
-  no API keys unless `ai.cli.allow_api_key`); stop = SIGTERM, 0.5 s, SIGKILL on the group.
+External agents (such as KAIC) consume structured engineering evidence via:
+`embed context [--elf PATH] [--svd PATH] [--map PATH] [--ld PATH] [--include-symbols] [--json]`
 
-## Safety rules the code keeps
+`schema: 2` retains all v1 fields and adds structured sections:
+- `diagnostics` (persistent/recent build diagnostics)
+- `symbols_and_deps` (incremental index summary, optional symbol graph)
+- `elf_analysis` (header, sections, relocations, DWARF, ABI, startup/vector validation)
+- `memory_usage` (Flash/RAM totals and linker map breakdown)
+- `debugger_state` (configured debug mode, target, ELF, simulation vs. hardware status)
+- `svd_metadata` (loaded device, peripherals, registers)
+- `toolchain_capabilities` (detected compilers, binutils, debuggers, QEMU, `rustup_targets`)
+- `last_task_result` (most recent task DAG outcome)
+
+EmbedIDE does not duplicate the KAIC agent harness and remains fully usable offline without AI.
+
+## Safety Boundaries
 
 - Processes are launched with explicit argument vectors, never through shell interpolation.
-- Files are written atomically (temporary file, flush, rename); saves refuse to overwrite a file that
-  changed on disk; new files are created with exclusive opens.
-- Hardware actions (flash, debug, serial) start only from explicit commands.
-- Secrets are never written to configuration, logs or error messages (`redact`, `sanitize`).
-- Output from programs, files and models is stripped of terminal control sequences before display.
-- Everything bounded: output buffers, line lengths, history, scrollback, snapshot size.
+- `DebugSession::start()` validates `config.remote` against empty strings, whitespace, NUL, quotes, and backslashes, and passes it unquoted to `-target-select remote`.
+- Read-only debugging inspection enforces `validate_readonly_expr()` to block assignments (`=`, `+=`, etc.), `++`, `--`, `set `, `call `, and control characters so hardware registers are never accidentally modified.
+- Physical hardware operations (`flash`, `hardware = true` tasks, `--confirm-hardware`) require explicit authorization and confirmation.
+- Files are written atomically (PID + sequence temp file, flush, rename); saves refuse to overwrite files modified on disk; new files use exclusive opens.
+- Secrets are never written to configuration, logs, or error messages (`redact`, `sanitize`).
+- Output from programs, files, and models is stripped of terminal control sequences before display.
+- All parsers (ELF, DWARF, CMSIS-SVD, GDB/MI, LSP headers, index JSON) enforce strict bounds and reject malformed or cyclic inputs without panicking.
 
-## Testing layers
+## Testing Layers
 
 | Layer | Where |
 |---|---|
-| unit and integration tests | `crates/*/src` (`#[cfg(test)]`) and `crates/*/tests/` |
-| mock CLIs and servers | `crates/embedide-ai/tests/fixtures/mock_cli.py`, `mock_agent.py`; a local HTTP mock for the API providers |
-| the real binary through a pseudo-terminal | `scripts/check-embed-pty.py`, `check-workspace-pty.py`, `check-tui-pty.py`, `check-terminal-pty.py` |
-| CLI contract | `scripts/check-native-cli.py`, `check-serial-bridge.py` |
-| real tools | tests skip themselves when gcc, clang, zig, nasm, rust-analyzer, … are missing |
+| unit and integration tests | `crates/*/src` (`#[cfg(test)]`) and `crates/*/tests/` (`434` tests passing) |
+| adversarial binary/SVD/index tests | `crates/embedide-core/tests/binary.rs`, `src/svd.rs`, `src/index.rs` |
+| live GDB/MI & RSP stub tests | `crates/embedide-core/tests/services.rs` (local GDB + loopback QEMU-mode RSP stub) |
+| mock CLIs and servers | `crates/embedide-ai/tests/fixtures/mock_cli.py`, `mock_agent.py`; local HTTP mock |
+| real binary through PTY | `scripts/check-embed-pty.py`, `check-workspace-pty.py`, `check-tui-pty.py`, `check-terminal-pty.py` |
+| CLI contract & benchmarks | `scripts/check-native-cli.py`, `check-serial-bridge.py`, `scripts/bench-competitive.py` (18 scenarios) |
+| real multi-arch builds | `crates/embedide-cli/tests/cli.rs` + offline `rust-cortex-m`/`c-cortex-m`/`c-riscv`/`x86` checks |
 
-See [status.md](status.md) for what has been verified with real tools and what has not.
+See [status.md](status.md), [compatibility-matrix.md](compatibility-matrix.md), and [benchmarks.md](benchmarks.md) for verified results and limitations.

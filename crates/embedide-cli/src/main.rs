@@ -1,10 +1,14 @@
 //! EmbedIDE command-line IDE. No GUI or Node.js runtime is required.
 mod cmd_ai;
+mod cmd_binary;
+mod cmd_embed;
 mod cmd_project;
 mod cmd_toolchain;
 mod serial_bridge;
 
 use clap::{Parser, Subcommand};
+use cmd_binary::BinaryCmd;
+use cmd_embed::{DebugCmd, IndexCmd, SvdCmd, TaskCmd};
 use cmd_project::{BuildArgs, ConfigCmd, ProjectCmd};
 use cmd_toolchain::ToolchainCmd;
 use embedide_core::{self as core, BuildOptions, BuildSystem, Error};
@@ -123,6 +127,44 @@ enum Commands {
     Targets,
     /// JSON-lines serial service on stdin/stdout (used by front ends).
     SerialBridge,
+    /// Inspect ELF binaries, Flash/RAM footprint, linker scripts/maps, diffs and disassembly.
+    #[command(subcommand)]
+    Binary(BinaryCmd),
+    /// Parse CMSIS-SVD peripheral/register maps and decode hardware values.
+    #[command(subcommand)]
+    Svd(SvdCmd),
+    /// Enumerate serial ports and recognized USB debug probes (read-only).
+    #[command(subcommand)]
+    Serial(cmd_embed::SerialCmd),
+    /// Incremental workspace source/linker/symbol index and change-impact graph.
+    #[command(subcommand)]
+    Index(IndexCmd),
+    /// Execute dependency-aware `[tasks.*]` workflow pipelines.
+    #[command(subcommand)]
+    Task(TaskCmd),
+    /// Non-interactive local GDB/MI debugging inspection.
+    #[command(subcommand)]
+    Debug(DebugCmd),
+    /// Structured JSON engineering snapshot (`schema: 2`) for KAIC and external agents.
+    Context {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Optional ELF firmware artifact to analyze and validate.
+        #[arg(long)]
+        elf: Option<PathBuf>,
+        /// Optional CMSIS-SVD file for peripheral metadata.
+        #[arg(long)]
+        svd: Option<PathBuf>,
+        /// Optional GNU ld `.map` file for per-object footprint breakdown.
+        #[arg(long)]
+        map: Option<PathBuf>,
+        /// Optional linker script (`.ld` / `memory.x`) for Flash/RAM limits.
+        #[arg(long)]
+        ld: Option<PathBuf>,
+        /// Include sample symbols extracted from the project index.
+        #[arg(long)]
+        include_symbols: bool,
+    },
 }
 
 /// CLI error: usage (exit 2) or operation (exit 1).
@@ -193,6 +235,8 @@ fn execute(command: Commands, interactive: bool, out: &Out) -> CliResult<Execute
         Commands::Doctor => {
             let user = embedide_workspace::UserConfig::load();
             let tools = cmd_toolchain::registry(user.as_ref().unwrap_or(&Default::default()), true);
+            let rust_targets = embedide_toolchains::rustup_targets();
+            let inventory = core::toolchains();
             let per_lang: serde_json::Map<String, Value> = embedide_toolchains::Language::ALL
                 .iter()
                 .map(|l| {
@@ -206,11 +250,54 @@ fn execute(command: Commands, interactive: bool, out: &Out) -> CliResult<Execute
                     )
                 })
                 .collect();
+            let present = |names: &[&str]| -> Vec<String> {
+                inventory
+                    .iter()
+                    .filter(|t| t.path.is_some() && names.contains(&t.name))
+                    .map(|t| t.name.to_string())
+                    .collect()
+            };
+            let binutils = present(&["objdump", "llvm-objdump", "readelf", "nm", "size", "ld.lld"]);
+            let debuggers = present(&[
+                "gdb",
+                "gdb-multiarch",
+                "arm-none-eabi-gdb",
+                "openocd",
+                "probe-rs",
+            ]);
+            let emulators = present(&[
+                "qemu-system-arm",
+                "qemu-system-riscv32",
+                "qemu-arm",
+                "qemu-x86_64",
+            ]);
+            let mut lsp = present(&[
+                "rust-analyzer",
+                "zls",
+                "fortls",
+                "gopls",
+                "pyright-langserver",
+                "basedpyright-langserver",
+                "pylsp",
+            ]);
+            let clangd = embedide_core::lsp::resolve_program("clangd");
+            if clangd != "clangd"
+                || std::env::var_os("PATH")
+                    .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("clangd").is_file()))
+            {
+                lsp.insert(
+                    0,
+                    std::path::PathBuf::from(clangd)
+                        .file_name()
+                        .map_or_else(|| "clangd".into(), |n| n.to_string_lossy().into_owned()),
+                );
+            }
             out.line(&format!(
-                "EmbedIDE {} on {}/{}",
+                "EmbedIDE {} on {}/{} (pkg: {})",
                 env!("CARGO_PKG_VERSION"),
                 std::env::consts::OS,
-                std::env::consts::ARCH
+                std::env::consts::ARCH,
+                embedide_toolchains::package_family()
             ));
             match embedide_workspace::UserConfig::path() {
                 Ok(p) => out.line(&format!(
@@ -239,11 +326,61 @@ fn execute(command: Commands, interactive: bool, out: &Out) -> CliResult<Execute
                     }
                 ));
             }
+            if !rust_targets.is_empty() {
+                out.line(&format!("rust_targets: {}", rust_targets.join(", ")));
+            }
+            out.line(&format!(
+                "binutils:  {}",
+                if binutils.is_empty() {
+                    "none".into()
+                } else {
+                    binutils.join(", ")
+                }
+            ));
+            out.line(&format!(
+                "debuggers: {}",
+                if debuggers.is_empty() {
+                    "none".into()
+                } else {
+                    debuggers.join(", ")
+                }
+            ));
+            out.line(&format!(
+                "emulators: {}",
+                if emulators.is_empty() {
+                    "none".into()
+                } else {
+                    emulators.join(", ")
+                }
+            ));
+            out.line(&format!(
+                "lsp:       {}",
+                if lsp.is_empty() {
+                    "none".into()
+                } else {
+                    lsp.join(", ")
+                }
+            ));
             out.line("Hardware is never probed by doctor.");
             (
-                json!({"os": std::env::consts::OS, "arch": std::env::consts::ARCH, "version": env!("CARGO_PKG_VERSION"),
-                    "inventory_only": true, "hardware_probed": false, "tools": core::toolchains(),
-                    "languages": per_lang, "config_error": user.err().map(|e| e.0)}),
+                json!({
+                    "os": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH,
+                    "package_family": embedide_toolchains::package_family(),
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "inventory_only": true,
+                    "hardware_probed": false,
+                    "tools": inventory,
+                    "languages": per_lang,
+                    "rust_targets": rust_targets,
+                    "groups": {
+                        "binutils": binutils,
+                        "debuggers": debuggers,
+                        "emulators": emulators,
+                        "lsp": lsp,
+                    },
+                    "config_error": user.err().map(|e| e.0),
+                }),
                 0,
                 true,
             )
@@ -295,11 +432,22 @@ fn execute(command: Commands, interactive: bool, out: &Out) -> CliResult<Execute
                 false,
             )
         }
-        Commands::Targets => (
-            json!({"hardware_verified": false, "targets": core::targets()?}),
-            0,
-            false,
-        ),
+        Commands::Targets => {
+            let legacy = core::targets()?;
+            let ext = core::extended_targets()?;
+            let total_count =
+                legacy.as_array().map_or(0, Vec::len) + ext.as_array().map_or(0, Vec::len);
+            (
+                json!({
+                    "hardware_verified": false,
+                    "total_count": total_count,
+                    "targets": legacy,
+                    "extended_targets": ext,
+                }),
+                0,
+                false,
+            )
+        }
         Commands::Toolchains => (json!({"tools": core::toolchains()}), 0, false),
         Commands::Build {
             path,
@@ -368,6 +516,32 @@ fn execute(command: Commands, interactive: bool, out: &Out) -> CliResult<Execute
             }
         }
         Commands::SerialBridge => unreachable!("handled before execute"),
+        Commands::Binary(c) => (cmd_binary::run(c, out)?, 0, true),
+        Commands::Svd(c) => (cmd_embed::run_svd(c, out)?, 0, true),
+        Commands::Serial(c) => (cmd_embed::run_serial_cmd(c, out)?, 0, true),
+        Commands::Index(c) => (cmd_embed::run_index(c, out)?, 0, true),
+        Commands::Task(c) => {
+            let (v, code) = cmd_embed::run_task_cmd(c, out)?;
+            (v, code, true)
+        }
+        Commands::Debug(c) => (cmd_embed::run_debug_cmd(c, out)?, 0, true),
+        Commands::Context {
+            path,
+            elf,
+            svd,
+            map,
+            ld,
+            include_symbols,
+        } => {
+            let opts = cmd_embed::ContextOptions {
+                elf,
+                svd,
+                map,
+                ld,
+                include_symbols,
+            };
+            (cmd_embed::context_cmd(&path, &opts, out)?, 0, true)
+        }
     })
 }
 
@@ -399,6 +573,13 @@ fn main() -> ExitCode {
         "project",
         "ai",
         "serial-bridge",
+        "binary",
+        "svd",
+        "serial",
+        "index",
+        "task",
+        "debug",
+        "context",
         "help",
     ];
     if args.len() == 1 {

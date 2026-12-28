@@ -27,6 +27,8 @@ pub struct IndentStyle {
     /// Language-aware indentation on Enter and for typed closers. When off,
     /// Enter keeps the current indentation only.
     pub auto: bool,
+    /// Auto-close paired brackets/quotes, skip over closers, and smart-backspace empty pairs.
+    pub auto_pairs: bool,
 }
 
 impl Default for IndentStyle {
@@ -35,18 +37,28 @@ impl Default for IndentStyle {
             width: 4,
             tabs: false,
             auto: true,
+            auto_pairs: false,
         }
     }
 }
 
 impl IndentStyle {
-    /// Settings with `width` clamped to 1..=16.
+    /// Settings with `width` clamped to 1..=16. Auto-pairs defaults off here so
+    /// programmatic/legacy callers keep exact literal typing unless opted in via
+    /// [`Self::with_auto_pairs`].
     pub fn new(width: usize, tabs: bool, auto: bool) -> Self {
         Self {
             width: width.clamp(1, 16),
             tabs,
             auto,
+            auto_pairs: false,
         }
+    }
+
+    /// Return a copy with `auto_pairs` toggled.
+    pub fn with_auto_pairs(mut self, enabled: bool) -> Self {
+        self.auto_pairs = enabled;
+        self
     }
 
     /// Adopt the file's own convention: tab-indented files (and Makefiles,
@@ -54,7 +66,8 @@ impl IndentStyle {
     /// with the configured width. Files without indentation keep `self`.
     pub fn detect(self, path: Option<&Path>, text: &str) -> Self {
         let makefile = path.is_some_and(|p| {
-            p.extension().is_some_and(|e| e == "mk")
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("mk") || e.eq_ignore_ascii_case("mak"))
                 || p.file_name().is_some_and(|n| {
                     ["Makefile", "makefile", "GNUmakefile"]
                         .iter()
@@ -120,6 +133,8 @@ enum Rules {
     Asm,
     /// Fortran block constructs (`program`, `module`, `subroutine`, `do`, `if ... then`, …).
     Fortran,
+    /// Makefile targets (`target: deps`) indent recipe lines with a leading tab.
+    Makefile,
     /// Keep the current indentation (TOML, text).
     Plain,
 }
@@ -130,14 +145,17 @@ fn rules(language: Language) -> Rules {
         | Language::Cpp
         | Language::Rust
         | Language::Zig
+        | Language::Go
         | Language::R
         | Language::JavaScript
         | Language::TypeScript
-        | Language::Json => Rules::Braces,
+        | Language::Json
+        | Language::LinkerScript => Rules::Braces,
         Language::Python => Rules::Python,
         Language::Shell => Rules::Shell,
         Language::Asm => Rules::Asm,
         Language::Fortran => Rules::Fortran,
+        Language::Makefile => Rules::Makefile,
         Language::Toml | Language::Plain => Rules::Plain,
     }
 }
@@ -205,13 +223,40 @@ fn opens_level(rules: Rules, code: &str) -> bool {
     let code = code.trim_end();
     match rules {
         Rules::Braces => code.ends_with(['{', '[', '(']),
-        Rules::Python => code.ends_with(':'),
+        Rules::Python => code.ends_with([':', '(', '[', '{']),
         Rules::Shell => {
-            code.ends_with(['{', '('])
-                || code
-                    .rsplit(|c: char| c.is_whitespace() || c == ';')
-                    .next()
-                    .is_some_and(|w| matches!(w, "then" | "do" | "else"))
+            if code.ends_with(['{', '(']) {
+                return true;
+            }
+            // Match shell clause openers only when they appear as a standalone keyword
+            // (after start-of-line, `;`, `&&`, `||`, or `|`), not `echo do`!
+            let trimmed = code.trim();
+            if trimmed.starts_with("case ") && trimmed.ends_with(" in") {
+                return true;
+            }
+            if matches!(trimmed, "then" | "do" | "else") {
+                return true;
+            }
+            for sep in [";", "&&", "||", "|"] {
+                if let Some((_, tail)) = trimmed.rsplit_once(sep) {
+                    if matches!(tail.trim(), "then" | "do" | "else") {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        Rules::Makefile => {
+            // Target rules start at col 0, contain `:` (not `:=` / `?=` / `+=`), not recipes.
+            leading(code).is_empty()
+                && code.contains(':')
+                && !code.contains(":=")
+                && !code.contains("?=")
+                && !code.contains("+=")
+                && !code.starts_with(['#', '.', '@'])
+                && code.split_once(':').is_some_and(|(lhs, rhs)| {
+                    !lhs.trim().is_empty() && !rhs.contains('=') && !rhs.contains(';')
+                })
         }
         Rules::Asm => {
             let word = code.trim();
@@ -292,7 +337,11 @@ fn fortran_opens_level(code: &str) -> bool {
     let second = words.next();
     match first {
         "program" | "submodule" | "subroutine" | "function" | "interface" | "contains" | "do"
-        | "block" | "associate" | "critical" | "else" | "elsewhere" | "case" | "rank" => true,
+        | "block" | "associate" | "critical" | "else" | "elsewhere" => true,
+        // Avoid false positives on variable assignments like `case = 1`, `rank = 1`, `type = 1`.
+        "case" | "rank" => {
+            !stmt.contains('=') || matches!(second, Some("is" | "default")) || stmt.contains('(')
+        }
         "module" => second != Some("procedure"),
         "abstract" => second == Some("interface"),
         "select" => matches!(second, Some("case" | "type" | "rank")),
@@ -301,14 +350,34 @@ fn fortran_opens_level(code: &str) -> bool {
             if second == Some("is") {
                 return true;
             }
+            if stmt.contains('=') && !stmt.contains("::") {
+                return false;
+            }
             // Derived type definition (`type :: foo`, `type, extends(...) :: foo`, `type foo`),
             // never a variable declaration (`type(foo) :: x`).
             let after_type = lower["type".len()..].trim_start();
             !after_type.starts_with('(')
         }
         "where" | "forall" => {
-            // Block form ends right after `(...)`, single-statement form has a body after `)`.
-            lower.ends_with(')')
+            // Block form ends right after `(...)` with balanced parens and no body after `)`.
+            let trimmed = lower.trim_end();
+            trimmed.ends_with(')') && {
+                let mut depth = 0i32;
+                let mut saw_open = false;
+                let mut closes_at_end = false;
+                for (i, ch) in trimmed.char_indices() {
+                    if ch == '(' {
+                        depth += 1;
+                        saw_open = true;
+                    } else if ch == ')' {
+                        depth -= 1;
+                        if saw_open && depth == 0 && i == trimmed.len() - 1 {
+                            closes_at_end = true;
+                        }
+                    }
+                }
+                closes_at_end
+            }
         }
         "change" => second == Some("team"),
         // Prefixed procedures: `pure subroutine`, `recursive integer function`, `elemental real(real64) function`, etc.
@@ -387,8 +456,11 @@ pub(crate) fn newline(
     }
     let deeper = style.make(style.columns(&base) + style.width);
     let opener = code_before.trim_end().as_bytes().last().copied();
-    let closes_here = rules == Rules::Braces
-        && opener.is_some_and(|o| after.trim_start().as_bytes().first() == Some(&closer_for(o)));
+    let closes_here = matches!(rules, Rules::Braces | Rules::Python)
+        && opener.is_some_and(|o| {
+            matches!(o, b'{' | b'[' | b'(')
+                && after.trim_start().as_bytes().first() == Some(&closer_for(o))
+        });
     if closes_here {
         // `{|}` → `{`, an indented empty line for the cursor, `}` at the base.
         let first = format!("{eol}{deeper}");
@@ -415,7 +487,7 @@ pub(crate) fn closer(
     let language = language(state);
     let rules = rules(language);
     let allowed = match rules {
-        Rules::Braces => matches!(typed, '}' | ']' | ')'),
+        Rules::Braces | Rules::Python => matches!(typed, '}' | ']' | ')'),
         Rules::Shell => typed == '}',
         _ => false,
     };
@@ -437,21 +509,24 @@ pub(crate) fn closer(
     let mut lexer = LineState::Normal;
     let mut codes = Vec::with_capacity(row - first);
     for r in first..row {
-        let (code, end) = code(language, &line_text(state, r)?, &lexer);
-        codes.push(code);
+        let raw = line_text(state, r)?;
+        let raw_indent = leading(&raw).to_string();
+        let (code, end) = code(language, &raw, &lexer);
+        codes.push((raw_indent, code));
         lexer = end;
     }
     if lexer != LineState::Normal {
         return Ok(None); // inside a block comment or string
     }
     let mut depth = 0usize;
-    for line in codes.iter().rev() {
+    for (raw_indent, line) in codes.iter().rev() {
         for &b in line.as_bytes().iter().rev() {
             if b == closer_for(open) {
                 depth += 1;
             } else if b == open {
                 if depth == 0 {
-                    let indent = leading(line).to_string();
+                    // Use original leading whitespace, never comment-blanked spaces (`/* c */ {`).
+                    let indent = raw_indent.clone();
                     let current = leading(&before);
                     if indent == current {
                         return Ok(None);
@@ -500,13 +575,16 @@ pub(crate) fn tab_text(state: &EditorState) -> Result<String, EditorError> {
     }
     let row = state.lines.row(state.cursor);
     let before = state.buffer.slice(state.lines.start(row)..state.cursor)?;
-    // Terminal cells, so tab stops line up after wide characters (中 = 2).
-    let column = before.chars().fold(0, |col, ch| {
-        if ch == '\t' {
-            (col / style.width + 1) * style.width
-        } else {
-            col + unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
-        }
-    });
+    // Terminal grapheme display cells, so tab stops line up after wide/ZWJ glyphs.
+    let column = unicode_segmentation::UnicodeSegmentation::graphemes(before.as_str(), true).fold(
+        0,
+        |col, g| {
+            if g == "\t" {
+                (col / style.width + 1) * style.width
+            } else {
+                col + unicode_width::UnicodeWidthStr::width(g)
+            }
+        },
+    );
     Ok(" ".repeat(style.width - column % style.width))
 }

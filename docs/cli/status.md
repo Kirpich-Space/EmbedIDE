@@ -1,4 +1,30 @@
-# CLI status — verified vs. unverified (2026-11-14, `embed` 0.1.0-alpha.1)
+# CLI status — verified vs. unverified (2026-12-28, `embed` 0.3.0)
+
+Environment of record: Linux x86_64 (Artix, `glibc`), rustc 1.99.1. For full per-platform and
+benchmark details see [compatibility-matrix.md](compatibility-matrix.md), [benchmarks.md](benchmarks.md),
+and [engineering-checkpoint.md](engineering-checkpoint.md).
+
+## Release check 0.3.0 (2026-12-28, Linux x86_64)
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -D warnings` | pass (0 warnings) |
+| `cargo test --workspace --locked -- --test-threads=2` | **453 passed, 0 failed, 0 ignored** (42 suites) |
+| `target/release/embed` (`glibc`, stripped, `11,179,216` B) & `musl` static-pie (`11,225,688` B, no `PT_INTERP`) | built & `--version`/`doctor --json` verified |
+| `scripts/check-native-cli.py` | **10/10** (`glibc`, `0.176 s`) & **10/10** (`musl`, `0.190 s`) |
+| `scripts/check-workspace-pty.py --measure` (`target/release/embed`) | **7/7** (`15.850 s`, RSS `9,152 KiB`, resize `0.207 ms`, `0` idle ticks) |
+| `scripts/check-terminal-pty.py --measure` (`target/debug/embedide-terminal`) | **4/4** (`0.412 s`, `0 B` startup `1.30 ms`, RSS `3,752 KiB`) |
+| Focused `0.3.0` PTY smoke (panels, PTY shell, `Ctrl+C`, `HISTORY`, live `clangd`, `F5 → F3 → Enter`, `:%s///g`, `:w`, rebuild, `:mouse`, clean `Ctrl+Q` / zero leaks) | pass (`V030_PTY_SMOKE_OK`) |
+| Visual QA (`120×36` truecolor PTY → PNG, inspected via `read_file`) | pass (Carbon Max workspace/diagnostics/completion/palette + Bone Max light theme) |
+| 9 host languages build+run (C, C++, Rust, Zig, Fortran, Python, Go, NASM, GNU as) + `embed build` (Makefile C, native Fortran, generated Fortran Makefile `make run`) | pass |
+| Live LSP PTY (`clangd`, `rust-analyzer`, `zls`) + offline fallback (Fortran, Python, Go) | pass |
+| `scripts/bench-competitive.py` | **18/18** (`100.0%`), cold CLI startup `1.31 ms` |
+| `cargo check --workspace --locked` for `x86_64-unknown-freebsd` & `x86_64-unknown-netbsd` | pass (cross-check only; SSH `kirpich@100.105.250.77:22` timed out) |
+| Legacy `scripts/check-embed-pty.py` (pre-`0.3.0` ASCII assertions) | 2 passed / 36 failed on legacy `NORMAL \|`, `> EXPLORER`, `ASSISTANT · NORMAL`, `> TERMINAL \|`, and ASCII `\|` column-split markers |
+
+GNU/Hurd is **unsupported** due to three upstream `Cargo.lock` blockers (`serialport 4.10.1`, `nix 0.26.4`, `portable-pty 0.9.0` → `serial2 0.2.39`).
+
+## Earlier Verified Baseline (`0.1.0-alpha.1`, 2026-11-14)
 
 Environment of record: Linux x86_64 (Artix), rustc 1.99.1. Evidence: `cargo test --workspace`,
 `crates/embedide-cli/tests/workflows.rs` (real compilers), `crates/embedide-cli/tests/ai.rs` and

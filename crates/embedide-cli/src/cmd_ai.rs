@@ -57,6 +57,15 @@ pub enum AiCmd {
         /// Attach a file as context (repeatable; [ai] exclude and secret patterns apply).
         #[arg(long = "file")]
         files: Vec<PathBuf>,
+        /// Attach ELF binary/Flash/RAM/ABI engineering summary.
+        #[arg(long)]
+        with_elf: Option<PathBuf>,
+        /// Attach incremental project index summary.
+        #[arg(long)]
+        with_index: bool,
+        /// Attach latest structured diagnostics summary.
+        #[arg(long)]
+        with_diagnostics: bool,
         /// Print the full reply at the end instead of streaming.
         #[arg(long)]
         no_stream: bool,
@@ -438,15 +447,31 @@ pub fn run(cmd: AiCmd, out: &Out) -> CliResult<(Value, u8)> {
         AiCmd::Chat {
             message,
             files,
+            with_elf,
+            with_index,
+            with_diagnostics,
             no_stream,
             pick,
         } => {
             let c = choose(&cfg, "chat", &pick)?;
-            let ctx = if files.is_empty() {
+            let mut ctx = if files.is_empty() {
                 None
             } else {
                 Some(gather(&files, &cfg)?)
             };
+            if with_elf.is_some() || with_index || with_diagnostics {
+                let anchor = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                let root = project_root().unwrap_or(anchor);
+                let ev = crate::cmd_embed::collect_evidence(
+                    &root,
+                    with_elf.as_deref(),
+                    with_index,
+                    with_diagnostics,
+                );
+                let block = context::format_evidence_block(&ev, 8192);
+                let target_ctx = ctx.get_or_insert_with(context::Context::default);
+                context::append_evidence(target_ctx, "embed://engineering-evidence", &block);
+            }
             let interactive = message.is_none() && std::io::stdin().is_terminal();
             let first = match message {
                 Some(m) => Some(m),

@@ -96,6 +96,17 @@ pub enum Motion {
     Line(u32),
     /// Last line of the document.
     LastLine,
+    /// Jump to matching `()`, `[]`, `{}` bracket (`%`).
+    MatchingBracket,
+    /// Jump to character on the current line (`f`/`F`/`t`/`T`).
+    FindChar {
+        /// Target character.
+        ch: char,
+        /// Search backward instead of forward.
+        backward: bool,
+        /// Stop one character before/after the target (`t`/`T`).
+        till: bool,
+    },
 }
 
 /// An operator awaiting a motion, text object or second operator key.
@@ -151,6 +162,14 @@ pub enum IdeAction {
     HideAssistant,
     /// Hide the terminal panel, like holding `Alt+3` and pressing Delete.
     HideTerminal,
+    /// Go to symbol definition (`gd`).
+    GotoDefinition,
+    /// Find symbol references (`gr`).
+    References,
+    /// Show symbol hover documentation (`K`).
+    Hover,
+    /// Navigate back in the jump stack (`Ctrl+O`).
+    JumpBack,
 }
 
 /// Supported Ex commands; arguments and shell escapes are deliberately rejected.
@@ -270,6 +289,18 @@ pub enum Action {
         /// Number of matches to advance.
         count: u32,
     },
+    /// Join `count` lines starting at the current line (`J`).
+    JoinLines {
+        /// Repeat count.
+        count: u32,
+    },
+    /// Swap anchor and head of the active Visual selection (`o`).
+    SwapVisualEnds,
+    /// Replace the active Visual selection with the unnamed register (`p`/`P`).
+    VisualPaste {
+        /// Same as paste before flag (both replace selection).
+        before: bool,
+    },
     /// Request a file/session command.
     Ex(ExCommand),
     /// Request an IDE action from a configured leader chord.
@@ -382,6 +413,13 @@ impl Keymap {
 enum Pending {
     None,
     Goto,
+    OperatorGoto(Operator, u32),
+    FindChar {
+        backward: bool,
+        till: bool,
+        count: u32,
+        operator: Option<Operator>,
+    },
     Leader,
     Operator(Operator, u32),
     InnerWord(Operator, u32),
@@ -476,6 +514,7 @@ impl VimInput {
             Key::Char('0') | Key::Home => Some(Motion::LineStart),
             Key::Char('^') => Some(Motion::FirstNonBlank),
             Key::Char('$') | Key::End => Some(Motion::LineEnd),
+            Key::Char('%') => Some(Motion::MatchingBracket),
             _ => None,
         }
     }
@@ -517,6 +556,9 @@ impl VimInput {
             if character == 'r' && idle && self.mode == Mode::Normal {
                 return Self::emit(Action::Redo(count));
             }
+            if character == 'o' && idle && self.mode == Mode::Normal {
+                return Self::emit(Action::Ide(IdeAction::JumpBack));
+            }
             return Ok(Dispatch::Unhandled);
         }
         if matches!(self.pending, Pending::None | Pending::Operator(..)) {
@@ -545,11 +587,46 @@ impl VimInput {
             }
             Pending::Goto => {
                 let line = self.take_count();
-                if key == Key::Char('g') {
-                    return Self::emit(Action::Move {
+                match key {
+                    Key::Char('g') => Self::emit(Action::Move {
                         motion: Motion::Line(line),
                         count: 1,
+                    }),
+                    Key::Char('d') => Self::emit(Action::Ide(IdeAction::GotoDefinition)),
+                    Key::Char('r') => Self::emit(Action::Ide(IdeAction::References)),
+                    _ => Ok(Dispatch::Consumed),
+                }
+            }
+            Pending::OperatorGoto(operator, count) => {
+                self.count = None;
+                if key == Key::Char('g') {
+                    self.after_operator(operator);
+                    return Self::emit(Action::Operate {
+                        operator,
+                        motion: Motion::Line(1),
+                        count,
                     });
+                }
+                Ok(Dispatch::Consumed)
+            }
+            Pending::FindChar {
+                backward,
+                till,
+                count,
+                operator,
+            } => {
+                self.count = None;
+                if let Key::Char(ch) = key {
+                    let motion = Motion::FindChar { ch, backward, till };
+                    if let Some(op) = operator {
+                        self.after_operator(op);
+                        return Self::emit(Action::Operate {
+                            operator: op,
+                            motion,
+                            count,
+                        });
+                    }
+                    return Self::emit(Action::Move { motion, count });
                 }
                 Ok(Dispatch::Consumed)
             }
@@ -596,6 +673,27 @@ impl VimInput {
         }
         if key == Key::Char('i') {
             self.pending = Pending::InnerWord(operator, count);
+            return Ok(Dispatch::Consumed);
+        }
+        if key == Key::Char('G') {
+            self.after_operator(operator);
+            return Self::emit(Action::Operate {
+                operator,
+                motion: Motion::LastLine,
+                count: 1,
+            });
+        }
+        if key == Key::Char('g') {
+            self.pending = Pending::OperatorGoto(operator, count);
+            return Ok(Dispatch::Consumed);
+        }
+        if let Key::Char(fc @ ('f' | 'F' | 't' | 'T')) = key {
+            self.pending = Pending::FindChar {
+                backward: matches!(fc, 'F' | 'T'),
+                till: matches!(fc, 't' | 'T'),
+                count,
+                operator: Some(operator),
+            };
             return Ok(Dispatch::Consumed);
         }
         if let Some(motion) = Self::motion(&key) {
@@ -659,6 +757,15 @@ impl VimInput {
             self.visual_kind = kind;
             return Self::emit(Action::BeginVisual(kind));
         }
+        if matches!(character, 'f' | 'F' | 't' | 'T') {
+            self.pending = Pending::FindChar {
+                backward: matches!(character, 'F' | 'T'),
+                till: matches!(character, 't' | 'T'),
+                count,
+                operator: None,
+            };
+            return Ok(Dispatch::Consumed);
+        }
         if character == '/' || character == '?' || (character == ':' && self.mode == Mode::Normal) {
             self.return_mode = self.mode;
             self.mode = Mode::Command;
@@ -688,7 +795,22 @@ impl VimInput {
             return Ok(Dispatch::Consumed);
         }
         if self.mode == Mode::Visual {
-            return Ok(Dispatch::Consumed);
+            return match character {
+                '>' | '<' => {
+                    self.mode = Mode::Normal;
+                    Self::emit(Action::ShiftSelection {
+                        dedent: character == '<',
+                    })
+                }
+                'o' => Self::emit(Action::SwapVisualEnds),
+                'p' | 'P' => {
+                    self.mode = Mode::Normal;
+                    Self::emit(Action::VisualPaste {
+                        before: character == 'P',
+                    })
+                }
+                _ => Ok(Dispatch::Consumed),
+            };
         }
         let position = match character {
             'i' => Some(InsertPosition::Before),
@@ -713,6 +835,25 @@ impl VimInput {
                 count,
             }),
             'x' => Self::emit(Action::DeleteForward(count)),
+            'D' => Self::emit(Action::Operate {
+                operator: Operator::Delete,
+                motion: Motion::LineEnd,
+                count,
+            }),
+            'C' => {
+                self.mode = Mode::Insert;
+                Self::emit(Action::Operate {
+                    operator: Operator::Change,
+                    motion: Motion::LineEnd,
+                    count,
+                })
+            }
+            'Y' => Self::emit(Action::Lines {
+                operator: Operator::Yank,
+                count,
+            }),
+            'J' => Self::emit(Action::JoinLines { count }),
+            'K' => Self::emit(Action::Ide(IdeAction::Hover)),
             _ => Ok(Dispatch::Consumed),
         }
     }
@@ -724,7 +865,18 @@ impl VimInput {
                 self.clear_prefix();
                 Self::emit(Action::FinishInsert)
             }
-            Key::Text(text) => Self::emit(Action::InsertText(text)),
+            Key::Text(text) => {
+                // Filter unsafe control bytes while keeping printable text and newlines.
+                let clean: String = text
+                    .chars()
+                    .filter(|c| !matches!(c, '\0' | '\x1b'))
+                    .collect();
+                if clean.is_empty() {
+                    Ok(Dispatch::Consumed)
+                } else {
+                    Self::emit(Action::InsertText(clean))
+                }
+            }
             Key::Char(closer @ ('}' | ']' | ')')) => Self::emit(Action::TypeCloser(closer)),
             Key::Char(character) if !character.is_control() => {
                 Self::emit(Action::InsertText(character.to_string()))
@@ -760,10 +912,23 @@ impl VimInput {
                 Ok(Dispatch::Consumed)
             }
             Key::Backspace => {
-                self.command.pop();
+                if let Some((idx, _)) = unicode_segmentation::UnicodeSegmentation::grapheme_indices(
+                    self.command.as_str(),
+                    true,
+                )
+                .next_back()
+                {
+                    self.command.truncate(idx);
+                }
                 Ok(Dispatch::Consumed)
             }
-            Key::Text(text) => self.append_command(&text),
+            Key::Text(text) => {
+                let clean: String = text
+                    .chars()
+                    .filter(|c| !c.is_control() && *c != '\n' && *c != '\r')
+                    .collect();
+                self.append_command(&clean)
+            }
             Key::Char(character) if !character.is_control() => {
                 self.append_command(&character.to_string())
             }

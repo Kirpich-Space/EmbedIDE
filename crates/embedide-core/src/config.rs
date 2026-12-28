@@ -171,31 +171,49 @@ impl Default for CompletionConfig {
     }
 }
 /// Languages that can have a configured language server.
-pub const LSP_LANGUAGES: [&str; 4] = ["rust", "c", "cpp", "zig"];
-/// GDB/MI with an optional owned OpenOCD server. Starting never loads firmware.
+pub const LSP_LANGUAGES: [&str; 8] = ["rust", "c", "cpp", "zig", "python", "go", "fortran", "r"];
+/// GDB/MI with optional OpenOCD or QEMU simulation. Starting never loads firmware.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DebugConfig {
     /// GDB executable, with cross debugger explicitly configurable.
     pub gdb: String,
+    /// Transport mode: `remote` (default), `local` (host ELF), or `qemu` (simulated target).
+    pub mode: String,
     /// Optional OpenOCD executable. None uses an existing server.
     pub openocd: Option<String>,
     /// OpenOCD -f files; their contents are executable project configuration.
     pub configs: Vec<String>,
-    /// Host:port, passed as a single MI argument.
+    /// Optional QEMU system emulator executable (e.g. `qemu-system-arm`).
+    pub qemu: Option<String>,
+    /// Extra arguments passed verbatim to QEMU (`-S` and `-gdb tcp::<remote>` are appended).
+    pub qemu_args: Vec<String>,
+    /// Host:port, passed as a single MI argument (used in `remote` and `qemu` modes).
     pub remote: String,
     /// ELF symbols, relative to root or absolute.
     pub elf: String,
+    /// Startup/connection timeout in seconds (clamped to 1..=120).
+    pub timeout_secs: u64,
 }
 impl Default for DebugConfig {
     fn default() -> Self {
         Self {
             gdb: "gdb".into(),
+            mode: "remote".into(),
             openocd: None,
             configs: Vec::new(),
+            qemu: None,
+            qemu_args: Vec::new(),
             remote: "127.0.0.1:3333".into(),
             elf: String::new(),
+            timeout_secs: 8,
         }
+    }
+}
+impl DebugConfig {
+    /// True when the debug target runs inside QEMU rather than physical hardware.
+    pub fn is_simulated(&self) -> bool {
+        self.mode == "qemu" || self.qemu.is_some()
     }
 }
 /// User-defined task with argument boundaries preserved.
@@ -335,22 +353,28 @@ impl NativeConfig {
         let mut bindings = std::collections::BTreeSet::new();
         for binding in config.keys.values() {
             let binding = binding.to_ascii_lowercase();
-            let valid = binding
-                .strip_prefix('f')
-                .and_then(|n| n.parse::<u8>().ok())
-                .is_some_and(|n| (1..=12).contains(&n))
-                || binding.strip_prefix("ctrl+").is_some_and(|letter| {
-                    letter == "space"
-                        || letter.len() == 1 && letter.as_bytes()[0].is_ascii_lowercase()
+            let is_fn = |s: &str| {
+                s.strip_prefix('f')
+                    .and_then(|n| n.parse::<u8>().ok())
+                    .is_some_and(|n| (1..=12).contains(&n))
+            };
+            let is_letter = |s: &str| s.len() == 1 && s.as_bytes()[0].is_ascii_lowercase();
+            let is_digit = |s: &str| s.len() == 1 && s.as_bytes()[0].is_ascii_digit();
+            let valid = is_fn(&binding)
+                || binding.strip_prefix("shift+").is_some_and(is_fn)
+                || binding.strip_prefix("ctrl+shift+").is_some_and(is_letter)
+                || binding.strip_prefix("ctrl+").is_some_and(|rest| {
+                    matches!(rest, "space" | "pageup" | "pagedown" | "]") || is_letter(rest)
                 })
                 || binding == "alt+\\"
+                || binding.strip_prefix("alt+shift+").is_some_and(is_letter)
                 || binding
                     .strip_prefix("ctrl+alt+")
                     .or_else(|| binding.strip_prefix("alt+"))
-                    .is_some_and(|digit| digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit());
+                    .is_some_and(|rest| is_digit(rest) || is_letter(rest));
             if !valid || !bindings.insert(binding) {
                 return Err(Error(
-                    "Key bindings must be unique F1..F12, ctrl+a..ctrl+z, ctrl+space, alt+\\, alt+0..alt+9 or ctrl+alt+0..ctrl+alt+9 chords"
+                    "Key bindings must be unique F1..F12, shift+F1..shift+F12, ctrl+a..ctrl+z, ctrl+shift+a..ctrl+shift+z, ctrl+space, ctrl+pageup/pagedown, ctrl+], alt+\\, alt+a..alt+z, alt+shift+a..alt+shift+z, alt+0..alt+9 or ctrl+alt+0..ctrl+alt+9 chords"
                         .into(),
                 ));
             }

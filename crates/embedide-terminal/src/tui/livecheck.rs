@@ -294,6 +294,10 @@ except SyntaxError as e:\n\
                 vec!["ast-check".into(), tmp_file.display().to_string()],
             ))
         }
+        "go" if ext == "go" => {
+            let program = find_in_path(&["gofmt"])?;
+            Some((program, vec!["-e".into(), tmp_file.display().to_string()]))
+        }
         "rust" if ext == "rs" && !job.root.join("Cargo.toml").exists() => {
             let program = find_in_path(&["rustc"])?;
             let out = tmp_dir.join("check.rmeta");

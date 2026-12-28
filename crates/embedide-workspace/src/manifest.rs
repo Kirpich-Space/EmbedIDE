@@ -159,6 +159,36 @@ impl InstallSection {
     }
 }
 
+/// `[tasks.<name>]`: reproducible, dependency-aware engineering workflow step.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkflowTask {
+    /// Human-readable description shown in `embed task list`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Explicit executable to launch without shell interpolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    /// Arguments passed verbatim to `program`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Optional working directory (relative inside project root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Task-local environment variables (`LD_*`, `PATH`, etc. are rejected).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Tasks that must succeed before this task starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    /// Built-in EmbedIDE action (`build`, `clean`, `index`, `binary-size`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<String>,
+    /// Marks hardware-mutating tasks (e.g. flashing); requires explicit confirmation.
+    #[serde(default)]
+    pub hardware: bool,
+}
+
 /// The whole manifest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -191,6 +221,9 @@ pub struct Manifest {
     /// `[install]`
     #[serde(default, skip_serializing_if = "InstallSection::is_empty")]
     pub install: InstallSection,
+    /// `[tasks.<name>]` workflow DAG definitions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tasks: BTreeMap<String, WorkflowTask>,
 }
 
 /// Variables that make a process load code or run programs chosen by whoever sets them (the dynamic
@@ -236,7 +269,70 @@ fn relative_inside(field: &str, p: &str) -> Result<()> {
     Ok(())
 }
 
+/// Parsed optional `[debug]` fields from `embedide.toml` so frontends do not depend on `toml`.
+#[derive(Debug, Clone, Default)]
+pub struct ManifestDebug {
+    /// GDB executable override.
+    pub gdb: Option<String>,
+    /// Transport mode (`remote`, `local`, `qemu`).
+    pub mode: Option<String>,
+    /// Host:port remote target.
+    pub remote: Option<String>,
+    /// OpenOCD executable override.
+    pub openocd: Option<String>,
+    /// OpenOCD `-f` config file list.
+    pub configs: Vec<String>,
+    /// QEMU system emulator executable.
+    pub qemu: Option<String>,
+    /// Extra QEMU arguments.
+    pub qemu_args: Vec<String>,
+    /// ELF artifact path.
+    pub elf: Option<String>,
+    /// Startup/connection timeout in seconds.
+    pub timeout_secs: Option<u64>,
+    /// Optional SVD file path.
+    pub svd: Option<String>,
+}
+
 impl Manifest {
+    /// Extract recognized `[debug]` fields from the preserved TOML table without executing anything.
+    pub fn debug_settings(&self) -> Option<ManifestDebug> {
+        let table = self.debug.as_ref()?;
+        let get_str = |k: &str| {
+            table
+                .get(k)
+                .and_then(toml::Value::as_str)
+                .map(str::to_string)
+        };
+        let get_vec = |k: &str| {
+            table
+                .get(k)
+                .and_then(toml::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(toml::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Some(ManifestDebug {
+            gdb: get_str("gdb"),
+            mode: get_str("mode"),
+            remote: get_str("remote"),
+            openocd: get_str("openocd"),
+            configs: get_vec("configs"),
+            qemu: get_str("qemu"),
+            qemu_args: get_vec("qemu_args"),
+            elf: get_str("elf"),
+            timeout_secs: table
+                .get("timeout_secs")
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| u64::try_from(v).ok()),
+            svd: get_str("svd"),
+        })
+    }
+
     /// A new manifest with debug and release profiles.
     pub fn new(name: &str, language: Language, system: BuildKind) -> Self {
         let mut profiles = BTreeMap::new();
@@ -275,6 +371,7 @@ impl Manifest {
             ai: AiSection::default(),
             debug: None,
             install: InstallSection::default(),
+            tasks: BTreeMap::new(),
         }
     }
 
@@ -372,6 +469,98 @@ impl Manifest {
                      so a project must not choose it. Set it in your shell, or use `embed toolchain search-dir` for compiler directories"
                 )));
             }
+        }
+        self.validate_tasks()?;
+        Ok(())
+    }
+
+    fn validate_tasks(&self) -> Result<()> {
+        for (name, task) in &self.tasks {
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+            {
+                return Err(Error(format!("Invalid task name '{name}'")));
+            }
+            match (&task.program, &task.builtin) {
+                (Some(_), Some(_)) => {
+                    return Err(Error(format!(
+                        "tasks.{name}: specify either `program` or `builtin`, not both"
+                    )));
+                }
+                (None, None) => {
+                    return Err(Error(format!(
+                        "tasks.{name}: requires either `program` or `builtin`"
+                    )));
+                }
+                (Some(p), None) => {
+                    if p.trim().is_empty() || p.contains(['\0', '\n', '\r']) {
+                        return Err(Error(format!(
+                            "tasks.{name}.program must be a single executable name/path"
+                        )));
+                    }
+                }
+                (None, Some(b)) => {
+                    if !matches!(b.as_str(), "build" | "clean" | "index" | "binary-size") {
+                        return Err(Error(format!(
+                            "tasks.{name}.builtin '{b}' is unsupported (use build, clean, index, or binary-size)"
+                        )));
+                    }
+                }
+            }
+            if task.args.iter().any(|a| a.contains('\0')) {
+                return Err(Error(format!("tasks.{name}.args cannot contain NUL bytes")));
+            }
+            if let Some(cwd) = &task.cwd {
+                relative_inside(&format!("tasks.{name}.cwd"), cwd)?;
+            }
+            for (k, v) in &task.env {
+                if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+                    return Err(Error(format!(
+                        "Invalid environment variable '{k}' in tasks.{name}"
+                    )));
+                }
+                if is_hijack_variable(k) {
+                    return Err(Error(format!(
+                        "tasks.{name}.env.{k} cannot be set in {MANIFEST_FILE}: loader/path variable is forbidden"
+                    )));
+                }
+            }
+            for dep in &task.depends_on {
+                if dep == name {
+                    return Err(Error(format!("tasks.{name} cannot depend on itself")));
+                }
+                if !self.tasks.contains_key(dep) {
+                    return Err(Error(format!(
+                        "tasks.{name}.depends_on references unknown task '{dep}'"
+                    )));
+                }
+            }
+        }
+        // Detect cycles using 3-color DFS (0=unvisited, 1=visiting, 2=done).
+        fn visit(
+            name: &str,
+            tasks: &BTreeMap<String, WorkflowTask>,
+            state: &mut BTreeMap<String, u8>,
+        ) -> Result<()> {
+            match state.get(name).copied().unwrap_or(0) {
+                2 => return Ok(()),
+                1 => return Err(Error(format!("Cyclic task dependency involving '{name}'"))),
+                _ => {}
+            }
+            state.insert(name.to_string(), 1);
+            if let Some(t) = tasks.get(name) {
+                for dep in &t.depends_on {
+                    visit(dep, tasks, state)?;
+                }
+            }
+            state.insert(name.to_string(), 2);
+            Ok(())
+        }
+        let mut state = BTreeMap::new();
+        for name in self.tasks.keys() {
+            visit(name, &self.tasks, &mut state)?;
         }
         Ok(())
     }
@@ -544,5 +733,64 @@ mod tests {
         assert!(!w
             .iter()
             .any(|x| x.contains("-Wall") || x.contains("--gc-sections")));
+    }
+
+    #[test]
+    fn workflow_tasks_validate_dag_paths_and_env() {
+        let toml = r#"
+schema = 1
+[project]
+name = "dag"
+language = "c"
+[profiles.debug]
+[tasks.build]
+builtin = "build"
+[tasks.verify]
+program = "echo"
+args = ["ok"]
+depends_on = ["build"]
+"#;
+        let m = Manifest::parse(toml).unwrap();
+        assert_eq!(m.tasks["verify"].depends_on, vec!["build"]);
+
+        let cycle = r#"
+schema = 1
+[project]
+name = "cyc"
+language = "c"
+[profiles.debug]
+[tasks.a]
+program = "true"
+depends_on = ["b"]
+[tasks.b]
+program = "true"
+depends_on = ["a"]
+"#;
+        assert!(Manifest::parse(cycle).unwrap_err().0.contains("Cyclic"));
+
+        let bad_cwd = r#"
+schema = 1
+[project]
+name = "esc"
+language = "c"
+[profiles.debug]
+[tasks.a]
+program = "true"
+cwd = "../outside"
+"#;
+        assert!(Manifest::parse(bad_cwd).is_err());
+
+        let bad_env = r#"
+schema = 1
+[project]
+name = "hijack"
+language = "c"
+[profiles.debug]
+[tasks.a]
+program = "true"
+[tasks.a.env]
+LD_PRELOAD = "/tmp/lib.so"
+"#;
+        assert!(Manifest::parse(bad_env).is_err());
     }
 }

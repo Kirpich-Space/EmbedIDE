@@ -272,3 +272,90 @@ fn goto_label_handles_utf8_prefix_and_reload_keeps_manifest_profile() {
     key(&mut app, KeyCode::Enter);
     assert_eq!(app.editor().state().position().unwrap().line, 0);
 }
+
+#[test]
+fn v030_focus_skips_hidden_panels_tabs_stay_stable_and_qemu_confirms() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.0.join("src")).unwrap();
+    f.write("src/a.c", "int alpha(void) { return 1; }\n");
+    f.write("src/b.c", "int beta(void) { return 2; }\n");
+    f.write(
+        "embedide.toml",
+        "schema = 1\n[project]\nname = \"demo\"\nlanguage = \"c\"\n[build]\nsystem = \"native\"\nsources = [\"src\"]\n[profiles.debug]\n[debug]\nmode = \"qemu\"\nqemu = \"qemu-system-arm\"\nqemu_args = [\"-machine\", \"lm3s6965evb\"]\nelf = \"fw.elf\"\n",
+    );
+    let mut app = Workspace::open(&f.0, 120, 32).unwrap();
+    app.open_file(&f.0.join("src/a.c")).unwrap();
+    app.open_file(&f.0.join("src/b.c")).unwrap();
+    // Non-rotating tabs keep a.c before b.c even when b.c is active.
+    let frame = app.frame().unwrap();
+    let tab_row: String = frame.rows[1].runs.iter().map(|r| r.text.as_str()).collect();
+    assert!(
+        tab_row.find("a.c").unwrap() < tab_row.find("b.c").unwrap(),
+        "tabs must not rotate: {tab_row}"
+    );
+    // Prev/next tab shortcuts work cleanly.
+    app.command("prev_document").unwrap();
+    assert_eq!(
+        app.editor().state().path(),
+        Some(f.0.join("src/a.c").as_path())
+    );
+    // Hiding explorer and assistant keeps F6 cycling strictly between visible panels.
+    app.command("hide_explorer").unwrap();
+    app.command("hide_assistant").unwrap();
+    assert_eq!(app.focus(), Focus::Editor);
+    key(&mut app, KeyCode::F(6));
+    assert_eq!(app.focus(), Focus::Panel);
+    key(&mut app, KeyCode::F(6));
+    assert_eq!(app.focus(), Focus::Editor);
+    // Relative line numbers & Ctrl+E dismissing popup while staying in Insert mode.
+    text(&mut app, ":set rnu");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.notification(), "Relative line numbers enabled");
+    text(&mut app, "ial");
+    app.handle(Event::Key(KeyEvent::new(
+        KeyCode::Char('e'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(
+        app.editor().input().mode(),
+        embedide_editor::vim::Mode::Insert
+    );
+    key(&mut app, KeyCode::Esc);
+    // QEMU command reads manifest [debug] and requires explicit confirmation.
+    app.command("debug_qemu").unwrap();
+    let text_frame = frame_text(&app.frame().unwrap());
+    assert!(text_frame.contains("SIMULATED QEMU"), "{text_frame}");
+    assert!(text_frame.contains("qemu-system-arm"), "{text_frame}");
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.notification(), "Cancelled");
+    // In-file substitution via :%s/a/b/g works cleanly.
+    app.open_file(&f.0.join("src/a.c")).unwrap();
+    text(&mut app, ":%s/alpha/gamma/g");
+    key(&mut app, KeyCode::Enter);
+    assert!(app.editor().state().buffer().contents().contains("gamma"));
+}
+
+#[test]
+fn v030_fuzzy_palette_and_fallback_search_work_without_rg() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.0.join("nested")).unwrap();
+    f.write("nested/mod.rs", "pub fn sensor_read() -> u32 { 42 }\n");
+    f.write(
+        "embedide.json",
+        r#"{"version":1,"native":{"tools":{"rg":"embedide-missing-rg-bin"}}}"#,
+    );
+    let mut app = Workspace::open(&f.0, 120, 32).unwrap();
+    // Ctrl+P finds nested file even when explorer folder is collapsed.
+    ctrl(&mut app, 'p');
+    text(&mut app, "nested/mod.rs");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.editor().state().path(),
+        Some(f.0.join("nested/mod.rs").as_path())
+    );
+    // Fuzzy Ctrl+K matches command IDs and labels (`qemu`).
+    ctrl(&mut app, 'k');
+    text(&mut app, "qemu");
+    assert!(frame_text(&app.frame().unwrap()).contains("QEMU"));
+    key(&mut app, KeyCode::Esc);
+}

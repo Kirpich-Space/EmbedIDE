@@ -338,7 +338,7 @@ pub fn build_manifest(
     let errors = outcome
         .diagnostics
         .iter()
-        .filter(|d| d.severity == "error")
+        .filter(|d| matches!(d.severity.as_str(), "error" | "fatal error"))
         .count();
     let warnings = outcome
         .diagnostics
@@ -370,7 +370,7 @@ pub fn build_manifest(
         for d in outcome
             .diagnostics
             .iter()
-            .filter(|d| d.severity == "error")
+            .filter(|d| matches!(d.severity.as_str(), "error" | "fatal error"))
             .take(10)
         {
             out.line(&format!(

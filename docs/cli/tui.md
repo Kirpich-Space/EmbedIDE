@@ -6,7 +6,7 @@ directory when the file is inside it). A missing file in an existing directory b
 is written only on `:w`. Subcommand names win over same-named files: use `embed ./build`. It needs an interactive terminal (`TERM` other than `dumb`); no GUI, Electron or Node.js.
 
 ```
-EmbedIDE 0.1.0-alpha.1 | Ready | project | target | profile            ← build status, project, target, profile
+EmbedIDE 0.3.0 | Ready | project | target | profile                ← build status, project, target, profile
 >main.c  uart.c*                                                ← open documents (* = unsaved)
 EXPLORER │ editor (Vim modes)                    │ AI · provider/model · state
 > src    │  1 int main(void) {                   │ you: …
@@ -143,7 +143,7 @@ Alt+1/2/3 therefore never reach programs in the integrated terminal.
 
 ## Theme
 
-`theme = "dark"` (default, **Carbon**), `"light"` (**Bone**) or `"mono"` in the user config; `:theme`
+`native.theme = "dark"` (default, **Carbon**), `"light"` (**Bone**) or `"mono"` in `embedide.json`; `:theme`
 cycles them. All colours live in `crates/embedide-terminal/src/tui/theme.rs` and come from the brand
 palette `Desige/embedide-palette.json`:
 
@@ -220,15 +220,16 @@ current Insert undo step.
 `clangd-21` on PATH, `/usr/local/llvm21/bin/clangd` (FreeBSD), `/usr/lib/llvm-21/bin/clangd` (Debian). The newest
 version found is used; set `completion.servers.c.command` to choose another.
 
-**Sources.** For Rust, C, C++ and Zig files EmbedIDE starts the matching language server the first time
-completion is needed in such a file (never when a directory is merely opened), one process per server
-for the workspace:
+| **Sources.** For Rust, C, C++, Zig, Python, Go, Fortran and R files EmbedIDE starts the matching language server when a file opens (one process per server for the workspace): |
 
 | Language | Server | Install (examples) |
 |---|---|---|
 | Rust | `rust-analyzer` | `rustup component add rust-analyzer` or your distribution's package |
 | C, C++ | `clangd` | the `clang` / `clang-tools` / `clangd` package of your distribution, or LLVM releases |
 | Zig | `zls` | the zigtools release matching your Zig version, or your distribution's package |
+| Python | `pyright-langserver` / `basedpyright-langserver` / `pylsp` | optional; editor and `ProjectIndex` fallback work without it |
+| Go | `gopls` | optional; `gofmt -e` live checks and fallback work without it |
+| Fortran / R | `fortls` / R `languageserver` | optional; fallback words/symbols work without it |
 
 Until a server is ready, when it is not installed, crashed, or for other languages (assembly, shell,
 Python, …) and untitled buffers, the popup offers **words from the current file**, labelled
@@ -264,9 +265,12 @@ scripts for rust-analyzer, uses another clangd, and turns zls off with an empty 
 rebound like any command (`"keys": {"suggest": "f12"}`). The existing `:complete` command is the
 separate, optional AI suggestion (ghost text).
 
-**Limitations:** snippet placeholders are inserted as plain text; extra edits a server attaches to an
-item (automatic imports) are not applied; there is no signature help, hover or LSP diagnostics yet;
+**Limitations:** extra edits a server attaches to an item (automatic imports) are not applied yet;
 indentation rules look back at most 2000 lines; shell `fi`/`done`/`esac` are not dedented as you type.
+In `0.3.0`, completion unifies LSP items, project symbols, keywords and snippets with fuzzy ranking,
+documentation/signature previews, `Ctrl+E` dismiss in Insert mode, and snippet expansion; LSP also
+powers diagnostics, `gd`/`F12` definition, `Ctrl+O` jump back, `K` hover card, `gr`/`Shift+F12`
+references, `Shift+F6` rename, and footer signature hints.
 
 ## Assembly
 

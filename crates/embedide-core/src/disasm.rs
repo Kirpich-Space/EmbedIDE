@@ -142,7 +142,7 @@ pub fn disassemble_builtin(elf: &Elf, path: &Path, intel: bool) -> Result<Listin
         .map_err(|e| Error(format!("Cannot stat {}: {e}", path.display())))?
         .len();
 
-    let is_rel = elf.kind == "REL";
+    let is_rel = elf.kind.starts_with("REL");
     let global_syms = if is_rel {
         Vec::new()
     } else {

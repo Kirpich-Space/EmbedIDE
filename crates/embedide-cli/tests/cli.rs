@@ -27,7 +27,11 @@ impl Fixture {
         Self(path)
     }
     fn write(&self, name: &str, contents: &str) {
-        fs::write(self.0.join(name), contents).unwrap();
+        let p = self.0.join(name);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, contents).unwrap();
     }
     fn cli(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_embed"))
@@ -385,4 +389,354 @@ fn positional_files_open_without_a_manifest_and_keep_subcommands() {
     for args in [vec!["--help"], vec!["--version"], vec!["doctor", "--json"]] {
         assert!(f.cli(&args).status.success(), "{args:?}");
     }
+}
+
+#[test]
+fn engineering_subcommands_binary_svd_index_task_debug_context_and_ai_dry_run_work() {
+    let f = Fixture::new();
+    f.write("include/cfg.h", "#define MAGIC_VAL 77\n");
+    f.write(
+        "src/main.c",
+        "#include \"cfg.h\"\nint main(void) { volatile int v = MAGIC_VAL; return v == 77 ? 0 : 1; }\n",
+    );
+    f.write(
+        "linker.ld",
+        "MEMORY {\n  FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 64K\n  RAM (xrw)  : ORIGIN = 0x20000000, LENGTH = 16K\n}\n_estack = ORIGIN(RAM) + LENGTH(RAM);\n",
+    );
+    f.write(
+        "mcu.svd",
+        r#"<device><name>TESTMCU</name><width>32</width><peripherals>
+<peripheral><name>GPIOA</name><baseAddress>0x40020000</baseAddress><addressBlock><offset>0x0</offset><size>0x400</size></addressBlock>
+<registers><register><name>MODER</name><addressOffset>0x0</addressOffset><size>32</size>
+<fields><field><name>MODER0</name><bitRange>[1:0]</bitRange></field><field><name>MODER5</name><bitOffset>10</bitOffset><bitWidth>2</bitWidth></field></fields>
+</register></registers></peripheral>
+<peripheral derivedFrom="GPIOA"><name>GPIOB</name><baseAddress>0x40020400</baseAddress></peripheral>
+</peripherals></device>"#,
+    );
+    f.write(
+        "embedide.toml",
+        r#"schema = 1
+[project]
+name = "eng"
+language = "c"
+[build]
+system = "native"
+[profiles.debug]
+flags = ["-O0", "-g"]
+[tasks.prep]
+program = "/bin/echo"
+args = ["ready"]
+[tasks.idx]
+builtin = "index"
+depends_on = ["prep"]
+[tasks.flash]
+program = "/bin/echo"
+args = ["flash"]
+hardware = true
+"#,
+    );
+
+    // 1. Linker script parsing
+    let ld_out = f.cli(&["binary", "ld", "linker.ld", "--json"]);
+    assert!(ld_out.status.success(), "{ld_out:?}");
+    let ld_json = json_output(&ld_out)["data"].clone();
+    assert_eq!(ld_json["limits"]["flash_bytes"], 64 * 1024);
+    assert_eq!(ld_json["limits"]["ram_bytes"], 16 * 1024);
+
+    // 2. SVD address lookup + decode
+    let svd_out = f.cli(&[
+        "svd",
+        "inspect",
+        "mcu.svd",
+        "--addr",
+        "0x40020400",
+        "--value",
+        "0x402",
+        "--json",
+    ]);
+    assert!(svd_out.status.success(), "{svd_out:?}");
+    let svd_json = json_output(&svd_out)["data"].clone();
+    assert_eq!(svd_json["match"]["peripheral"], "GPIOB");
+    assert_eq!(svd_json["decoded"][0]["value"], 2);
+    assert_eq!(svd_json["decoded"][1]["value"], 1);
+
+    // 3. Incremental index build (cold + warm cache reuse) and impact graph
+    let idx1 = f.cli(&["index", "build", ".", "--json"]);
+    assert!(idx1.status.success());
+    assert!(
+        json_output(&idx1)["data"]["stats"]["reindexed"]
+            .as_u64()
+            .unwrap()
+            >= 3
+    );
+    let idx2 = f.cli(&["index", "build", ".", "--json"]);
+    assert!(idx2.status.success());
+    let stats2 = json_output(&idx2)["data"]["stats"].clone();
+    assert_eq!(stats2["reindexed"], 0);
+    assert!(stats2["unchanged"].as_u64().unwrap() >= 3);
+
+    let imp = f.cli(&["index", "impact", "include/cfg.h", "--path", ".", "--json"]);
+    assert!(imp.status.success());
+    assert!(json_output(&imp)["data"]["impact"]["transitive_dependents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "src/main.c"));
+
+    // 4. Task list, dry-run, and hardware confirmation gate
+    let tlist = f.cli(&["task", "list", ".", "--json"]);
+    assert!(tlist.status.success());
+    let tdry = f.cli(&["task", "run", "idx", "--path", ".", "--dry-run", "--json"]);
+    assert!(tdry.status.success());
+    assert_eq!(json_output(&tdry)["data"]["order"], json!(["prep", "idx"]));
+    let hw_refused = f.cli(&["task", "run", "flash", "--path", ".", "--json"]);
+    assert_eq!(hw_refused.status.code(), Some(1));
+
+    // 5. Context JSON & AI chat dry-run with engineering evidence (zero network)
+    let ctx_out = f.cli(&["context", ".", "--json"]);
+    assert!(ctx_out.status.success());
+    assert!(json_output(&ctx_out)["data"]["evidence"]["index_summary"].is_string());
+
+    let ai_dry = f.cli(&[
+        "ai",
+        "chat",
+        "explain build state",
+        "--with-index",
+        "--dry-run",
+        "--provider",
+        "openai",
+        "--model",
+        "gpt-4o",
+        "--json",
+    ]);
+    assert!(
+        ai_dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ai_dry.stderr)
+    );
+    let ai_json = json_output(&ai_dry)["data"].clone();
+    assert!(ai_json["request"]["messages"]
+        .to_string()
+        .contains("indexed_files="));
+
+    // 6. Real GCC + GDB ELF inspect/size/diff/debug (when host gcc/gdb installed)
+    let has_gcc = Command::new("gcc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if has_gcc {
+        let b1 = Command::new("gcc")
+            .args(["-g", "-O0", "-Iinclude", "src/main.c", "-o", "app1.elf"])
+            .current_dir(&f.0)
+            .status()
+            .unwrap();
+        assert!(b1.success());
+        let insp = f.cli(&["binary", "inspect", "app1.elf", "--abi", "--json"]);
+        assert!(insp.status.success());
+        assert!(json_output(&insp)["data"]["abi"]["stripped"] == false);
+
+        let sz = f.cli(&["binary", "size", "app1.elf", "--ld", "linker.ld", "--json"]);
+        assert!(sz.status.success());
+        assert!(json_output(&sz)["data"]["flash_bytes"].as_u64().unwrap() > 0);
+
+        let df = f.cli(&["binary", "diff", "app1.elf", "app1.elf", "--json"]);
+        assert!(df.status.success());
+        assert_eq!(json_output(&df)["data"]["flash_delta"], 0);
+
+        if Command::new("gdb")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let dbg = f.cli(&["debug", "run", "app1.elf", "--break", "main", "--json"]);
+            assert!(
+                dbg.status.success(),
+                "{}",
+                String::from_utf8_lossy(&dbg.stderr)
+            );
+            assert!(json_output(&dbg)["data"]["record_count"].as_u64().unwrap() >= 4);
+        }
+
+        // 7. Schema v2 KAIC context contract & serial ports enumeration
+        let ctx_v2 = f.cli(&[
+            "context",
+            ".",
+            "--elf",
+            "app1.elf",
+            "--svd",
+            "mcu.svd",
+            "--ld",
+            "linker.ld",
+            "--include-symbols",
+            "--json",
+        ]);
+        assert!(
+            ctx_v2.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ctx_v2.stderr)
+        );
+        let cv = json_output(&ctx_v2)["data"].clone();
+        assert_eq!(cv["schema"], 2);
+        for key in [
+            "diagnostics",
+            "symbols_and_deps",
+            "elf_analysis",
+            "memory_usage",
+            "debugger_state",
+            "svd_metadata",
+            "toolchain_capabilities",
+            "last_task_result",
+        ] {
+            assert!(cv.get(key).is_some(), "missing schema v2 section: {key}");
+        }
+        assert_eq!(cv["svd_metadata"]["peripheral_count"], 2);
+        assert!(cv["elf_analysis"]["dwarf"]["sections"].is_array());
+        assert_eq!(cv["debugger_state"]["hardware_confirmation_required"], true);
+    }
+
+    let ser = f.cli(&["serial", "ports", "--json"]);
+    assert!(ser.status.success());
+    assert!(json_output(&ser)["data"]["ports"].is_array());
+}
+
+#[test]
+fn multi_arch_firmware_builds_have_zero_entry_warnings_and_match_readelf() {
+    let has_tool = |name: &str| {
+        Command::new(name)
+            .arg("version")
+            .output()
+            .or_else(|_| Command::new(name).arg("--version").output())
+            .is_ok_and(|o| o.status.success())
+    };
+    if !has_tool("zig") {
+        return;
+    }
+
+    let f = Fixture::new();
+
+    // 1. ARM Cortex-M4 (stm32f407vg) via zig-cc — zero linker/assembler warnings & valid vector table.
+    let arm_dir = f.0.join("arm_cm4");
+    let init_arm = f.cli(&[
+        "project",
+        "init",
+        arm_dir.to_str().unwrap(),
+        "--template",
+        "c-cortex-m",
+        "--board",
+        "stm32f407vg",
+        "--toolchain",
+        "c=zig-cc",
+        "--json",
+    ]);
+    assert!(init_arm.status.success(), "{init_arm:?}");
+    let build_arm = f.cli(&["build", arm_dir.to_str().unwrap(), "--json"]);
+    assert!(
+        build_arm.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&build_arm.stdout),
+        String::from_utf8_lossy(&build_arm.stderr)
+    );
+    let arm_diags = json_output(&build_arm)["data"]["outcome"]["diagnostics"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        arm_diags.is_empty(),
+        "expected zero warnings for fixed Cortex-M template, got: {arm_diags:?}"
+    );
+    let arm_elf = arm_dir.join("build/debug/arm_cm4.elf");
+    let insp_arm = f.cli(&[
+        "binary",
+        "inspect",
+        arm_elf.to_str().unwrap(),
+        "--abi",
+        "--startup",
+        "--validate",
+        "--json",
+    ]);
+    assert!(insp_arm.status.success());
+    let ia = json_output(&insp_arm)["data"].clone();
+    assert_eq!(ia["elf"]["machine"], "ARM");
+    assert_eq!(ia["startup"]["has_reset_handler"], true);
+    assert_eq!(ia["validation"]["valid"], true, "{ia:?}");
+    assert_eq!(ia["validation"]["vector_table"]["sp_aligned_8"], true);
+    assert_eq!(ia["validation"]["vector_table"]["reset_is_thumb"], true);
+
+    if has_tool("llvm-readelf") {
+        let re = Command::new("llvm-readelf")
+            .args(["-h"])
+            .arg(&arm_elf)
+            .output()
+            .unwrap();
+        assert!(re.status.success());
+        let txt = String::from_utf8_lossy(&re.stdout);
+        assert!(txt.contains("ARM"), "{txt}");
+    }
+
+    // 2. RISC-V 32 (qemu-virt-rv32) via zig-cc — verified independently via llvm-readelf.
+    let rv_dir = f.0.join("rv32_fw");
+    let init_rv = f.cli(&[
+        "project",
+        "init",
+        rv_dir.to_str().unwrap(),
+        "--template",
+        "c-riscv",
+        "--board",
+        "qemu-virt-rv32",
+        "--toolchain",
+        "c=zig-cc",
+        "--json",
+    ]);
+    assert!(init_rv.status.success(), "{init_rv:?}");
+    let build_rv = f.cli(&["build", rv_dir.to_str().unwrap(), "--json"]);
+    assert!(
+        build_rv.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&build_rv.stdout),
+        String::from_utf8_lossy(&build_rv.stderr)
+    );
+    let rv_elf = rv_dir.join("build/debug/rv32_fw.elf");
+    let insp_rv = f.cli(&[
+        "binary",
+        "inspect",
+        rv_elf.to_str().unwrap(),
+        "--abi",
+        "--startup",
+        "--validate",
+        "--json",
+    ]);
+    assert!(insp_rv.status.success());
+    let ir = json_output(&insp_rv)["data"].clone();
+    assert_eq!(ir["elf"]["machine_id"], 243);
+    assert_eq!(ir["elf"]["entry"], 0x8000_0000u64);
+    assert_eq!(ir["validation"]["valid"], true, "{ir:?}");
+
+    // 3. 32-bit x86 ELF32 via zig cc -target x86-linux-musl.
+    let x86_src = f.0.join("x86.c");
+    let x86_elf = f.0.join("x86.elf");
+    fs::write(&x86_src, "int main(void) { return 0; }\n").unwrap();
+    let zx = Command::new("zig")
+        .args(["cc", "-target", "x86-linux-musl", "-o"])
+        .arg(&x86_elf)
+        .arg(&x86_src)
+        .status()
+        .unwrap();
+    assert!(zx.success());
+    let insp_x86 = f.cli(&["binary", "inspect", x86_elf.to_str().unwrap(), "--json"]);
+    assert!(insp_x86.status.success());
+    assert_eq!(json_output(&insp_x86)["data"]["elf"]["class"], 32);
+
+    // 4. AVR template validates cleanly (no claim of compilation when avr-gcc is absent).
+    let avr_dir = f.0.join("avr_fw");
+    let init_avr = f.cli(&[
+        "project",
+        "init",
+        avr_dir.to_str().unwrap(),
+        "--template",
+        "c-avr",
+        "--board",
+        "atmega328p",
+        "--json",
+    ]);
+    assert!(init_avr.status.success());
 }

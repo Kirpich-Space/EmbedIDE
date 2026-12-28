@@ -13,6 +13,7 @@ mod fortran;
 pub mod makefile;
 mod native;
 pub mod select;
+pub mod tasks;
 
 use embedide_core::{
     diagnostics::{self, Diagnostic},
@@ -108,6 +109,10 @@ pub struct Prepared {
     pub artifact: Option<PathBuf>,
     /// Sources skipped because they are up to date (native builds).
     pub up_to_date: usize,
+    /// Number of leading compile steps in `steps` safe to run concurrently.
+    pub parallel_compile_count: usize,
+    /// Maximum concurrency requested by caller.
+    pub jobs: usize,
     /// Files written after a successful run (native command hashes).
     #[serde(skip)]
     pub(crate) stamps: Vec<(PathBuf, String)>,
@@ -514,6 +519,8 @@ fn external(
         env: m.map(|m| m.env.clone()).unwrap_or_default(),
         artifact: None,
         up_to_date: 0,
+        parallel_compile_count: 0,
+        jobs: req.jobs.max(1),
         stamps: Vec::new(),
         output_root: None,
         dirs: Vec::new(),
@@ -553,8 +560,56 @@ pub fn run(
             dropped_bytes: 0,
         });
     }
-    let task = ProcessTask::start(prepared.plan(), prepared.env.clone())?;
+
     let mut diags = Vec::new();
+    let mut dropped_bytes = 0u64;
+    let mut rest_start = 0usize;
+
+    let parallel_count = prepared.parallel_compile_count.min(prepared.steps.len());
+    if parallel_count > 1 && prepared.jobs > 1 {
+        let batch = run_parallel_compiles(prepared, parallel_count, cancel)?;
+        for (cmd, chunks) in batch.outputs {
+            on_event(Event::Command(&cmd));
+            for (text, err) in chunks {
+                on_event(Event::Output(&text, err));
+            }
+        }
+        diags.extend(batch.diags);
+        dropped_bytes = dropped_bytes.saturating_add(batch.dropped);
+        if !batch.all_ok {
+            return Ok(Outcome {
+                success: false,
+                exit_code: batch.first_err_code,
+                cancelled: cancel.is_cancelled(),
+                diagnostics: diags,
+                artifact: None,
+                elapsed_ms: started.elapsed().as_millis(),
+                dropped_bytes,
+            });
+        }
+        rest_start = parallel_count;
+    }
+
+    let remaining: Vec<ProcessSpec> = prepared.steps[rest_start..].to_vec();
+    if remaining.is_empty() {
+        prepared.commit();
+        return Ok(Outcome {
+            success: true,
+            exit_code: Some(0),
+            cancelled: false,
+            diagnostics: diags,
+            artifact: prepared.artifact.clone().filter(|a| a.exists()),
+            elapsed_ms: started.elapsed().as_millis(),
+            dropped_bytes,
+        });
+    }
+
+    let plan = BuildPlan {
+        directory: prepared.root.clone(),
+        system: BuildSystem::Make,
+        steps: remaining,
+    };
+    let task = ProcessTask::start(plan, prepared.env.clone())?;
     let mut pending = [String::new(), String::new()];
     let mut parsers = [
         diagnostics::Parser::default(),
@@ -607,7 +662,156 @@ pub fn run(
             None
         },
         elapsed_ms: started.elapsed().as_millis(),
-        dropped_bytes: task.dropped_bytes(),
+        dropped_bytes: dropped_bytes.saturating_add(task.dropped_bytes()),
+    })
+}
+
+type ParallelStepResult = (
+    usize,
+    bool,
+    Option<i32>,
+    u64,
+    String,
+    Vec<(String, bool)>,
+    Vec<Diagnostic>,
+);
+
+struct ParallelBatchOutcome {
+    all_ok: bool,
+    first_err_code: Option<i32>,
+    dropped: u64,
+    outputs: Vec<(String, Vec<(String, bool)>)>,
+    diags: Vec<Diagnostic>,
+}
+
+fn run_parallel_compiles(
+    prepared: &Prepared,
+    count: usize,
+    cancel: &Cancel,
+) -> Result<ParallelBatchOutcome> {
+    use std::{collections::VecDeque, sync::Mutex};
+
+    let queue: Mutex<VecDeque<(usize, ProcessSpec)>> = Mutex::new(
+        prepared.steps[..count]
+            .iter()
+            .cloned()
+            .enumerate()
+            .collect(),
+    );
+    let results: Mutex<Vec<ParallelStepResult>> = Mutex::new(Vec::with_capacity(count));
+    let failed = AtomicBool::new(false);
+    let workers = prepared.jobs.max(1).min(count);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if cancel.is_cancelled() || failed.load(Ordering::Acquire) {
+                    break;
+                }
+                let next = {
+                    let mut guard = queue.lock().expect("queue lock");
+                    guard.pop_front()
+                };
+                let Some((idx, spec)) = next else { break };
+                let plan = BuildPlan {
+                    directory: prepared.root.clone(),
+                    system: BuildSystem::Make,
+                    steps: vec![spec.clone()],
+                };
+                let mut cmd_line = String::new();
+                let mut chunks = Vec::new();
+                let mut pending = [String::new(), String::new()];
+                let mut parsers = [
+                    diagnostics::Parser::default(),
+                    diagnostics::Parser::default(),
+                ];
+                let mut step_diags = Vec::new();
+                let mut dropped = 0u64;
+                let mut exit_code = None;
+                let mut ok = false;
+
+                match ProcessTask::start(plan, prepared.env.clone()) {
+                    Ok(task) => {
+                        let mut finished = None;
+                        while finished.is_none() {
+                            if cancel.is_cancelled() || failed.load(Ordering::Acquire) {
+                                task.cancel();
+                            }
+                            for ev in task.drain() {
+                                match ev {
+                                    ProcessEvent::Command(c) => cmd_line = c,
+                                    ProcessEvent::Output(text, err) => {
+                                        chunks.push((text.clone(), err));
+                                        let buf = &mut pending[err as usize];
+                                        buf.push_str(&text);
+                                        while let Some(nl) = buf.find('\n') {
+                                            let line: String = buf.drain(..=nl).collect();
+                                            if let Some(d) =
+                                                parsers[err as usize].feed(line.trim_end())
+                                            {
+                                                step_diags.push(d);
+                                            }
+                                        }
+                                    }
+                                    ProcessEvent::Finished(code, _) => finished = Some(code),
+                                }
+                            }
+                            if finished.is_none() {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                        for (buf, parser) in pending.iter().zip(parsers.iter_mut()) {
+                            if let Some(d) = parser.feed(buf.trim_end()) {
+                                step_diags.push(d);
+                            }
+                        }
+                        dropped = task.dropped_bytes();
+                        exit_code = finished.flatten();
+                        ok = exit_code == Some(0) && !cancel.is_cancelled();
+                    }
+                    Err(e) => {
+                        let msg = format!("{e}\n");
+                        chunks.push((msg, true));
+                    }
+                }
+                if !ok {
+                    failed.store(true, Ordering::Release);
+                }
+                results
+                    .lock()
+                    .expect("results lock")
+                    .push((idx, ok, exit_code, dropped, cmd_line, chunks, step_diags));
+            });
+        }
+    });
+
+    let mut rows = results.into_inner().expect("results");
+    rows.sort_by_key(|r| r.0);
+
+    let mut all_ok = !cancel.is_cancelled() && !failed.load(Ordering::Acquire);
+    let mut first_err_code = None;
+    let mut total_dropped = 0u64;
+    let mut outputs = Vec::with_capacity(rows.len());
+    let mut all_diags = Vec::new();
+
+    for (_, ok, code, dropped, cmd, chunks, diags) in rows {
+        if !ok {
+            all_ok = false;
+            if first_err_code.is_none() {
+                first_err_code = code;
+            }
+        }
+        total_dropped = total_dropped.saturating_add(dropped);
+        outputs.push((cmd, chunks));
+        all_diags.extend(diags);
+    }
+
+    Ok(ParallelBatchOutcome {
+        all_ok,
+        first_err_code,
+        dropped: total_dropped,
+        outputs,
+        diags: all_diags,
     })
 }
 

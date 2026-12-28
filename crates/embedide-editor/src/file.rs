@@ -198,7 +198,11 @@ impl FileBinding {
             None
         };
         let parent = self.path.parent().ok_or(EditorError::NoPath)?;
-        let (temporary, mut file) = Temporary::create(parent)?;
+        let (temporary, mut file) = if original.is_some() {
+            Temporary::create(parent, true)?
+        } else {
+            Temporary::create(parent, false)?
+        };
         buffer.write_to(&mut file)?;
         if let Some(metadata) = &original {
             file.set_permissions(metadata.permissions())?;
@@ -230,8 +234,18 @@ impl FileBinding {
         let replaced_existing = self.baseline.is_some();
         if replaced_existing {
             platform::replace(&temporary.0, &self.path)?;
-        } else {
-            fs::hard_link(&temporary.0, &self.path)?;
+        } else if let Err(err) = fs::hard_link(&temporary.0, &self.path) {
+            // Filesystems without hard links (e.g. FAT32/exFAT/some FUSE mounts):
+            // re-check target absence and commit via rename.
+            if matches!(
+                err.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+            ) && matches!(entry(&self.path), Err(EditorError::Io(e)) if e.kind() == io::ErrorKind::NotFound)
+            {
+                platform::replace(&temporary.0, &self.path)?;
+            } else {
+                return Err(err.into());
+            }
         }
         drop(temporary);
         self.baseline = Some(saved);
@@ -244,11 +258,16 @@ impl FileBinding {
 
 struct Temporary(PathBuf);
 impl Temporary {
-    fn create(parent: &Path) -> io::Result<(Self, File)> {
+    fn create(parent: &Path, private: bool) -> io::Result<(Self, File)> {
         for _ in 0..64 {
             let number = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!(".embedide-{}-{number}.tmp", std::process::id()));
-            match platform::create_temporary(&path) {
+            let result = if private {
+                platform::create_temporary(&path)
+            } else {
+                platform::create_temporary_default_mode(&path)
+            };
+            match result {
                 Ok(file) => return Ok((Self(path), file)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),

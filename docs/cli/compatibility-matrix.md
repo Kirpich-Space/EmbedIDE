@@ -1,0 +1,31 @@
+# EmbedIDE Platform & Hardware Compatibility Matrix (`0.3.0`)
+
+Each platform uses an explicit honest status (`native runtime` / `cross-build` / `unsupported` / `not tested`) and strictly separates `cargo check`, linked binaries, native execution, PTY verification, simulation, and physical hardware. No X11, Wayland, or GUI framework dependencies are required anywhere in the workspace.
+
+## Operating Systems
+
+| Platform | Status | `cargo check` | Linked Binary | Native Execution / PTY | Physical Hardware | Exact Evidence & Notes |
+|---|---|---|---|---|---|---|
+| **Linux x86_64 (`glibc`)** | **native runtime** | Verified | Verified (`11,179,216` B, stripped) | Verified | Untested | Host release binary (`SHA-256: 542ce4988106af5a8c1608b5d5130f5b33ee302cc647ad373eaa541426605166`), `453/453` workspace tests (`42` suites), `check-native-cli.py` `10/10`, `check-workspace-pty.py` `7/7`, `bench-competitive.py` `18/18` |
+| **Linux x86_64 (`musl`, static-pie)** | **native runtime** (host kernel CLI) | Verified | Verified (`11,225,688` B, stripped, no `PT_INTERP`) | CLI Verified (`10/10`) | Untested | Built with `zig cc -target x86_64-linux-musl` wrapper + `zig ar` for C crates and rustup `rust-lld` linker (`SHA-256: 516dd185c63b010aaace160994d045e7bed50bdad4873a157115b07a489b3c9d`, `BuildID[sha1]=43f10e2cc7024f7d977faf50e62e463fab3383c0`); `check-native-cli.py` `10/10` (`0.190 s`), `doctor --json` OK |
+| **Artix Linux (`glibc`, OpenRC/runit/s6)** | **native runtime** | Verified | Verified | Verified (active host) | Untested | Active verification host; zero `systemd` dependency |
+| **Void Linux (`glibc`)** | **not tested** | Not run on Void | Compatible Linux `glibc` artifact | Not run on Void | Untested | `xbps` package hints implemented; no Void `glibc` host available in this session |
+| **Void Linux (`musl`)** | **not tested** | Covered by `musl` target | Static-pie `musl` artifact ready | Not run on Void host | Untested | CI builds `musl` in `.github/workflows/release.yml`; no live Void `musl` host available |
+| **Alpine Linux (`musl`)** | **not tested** | Covered by `musl` target | Static-pie `musl` artifact ready | Not run on Alpine host | Untested | Zero dynamic `glibc` dependency verified via `readelf -l` (`no PT_INTERP`); `apk` hints implemented; no live Alpine container/host tested in `0.3.0` |
+| **Chimera Linux (`musl`)** | **not tested** | Covered by `musl` target | Static-pie `musl` artifact ready | Not run on Chimera host | Untested | Portable `CC =`/`CXX =`/`FC =` Makefiles avoid GNU-make `g++`/`f77` default assumptions; no live Chimera host tested in `0.3.0` |
+| **FreeBSD x86_64** | **cross-build** (`cargo check`; prior `0.1.0-alpha.1` native runtime) | Verified (`0.76 s` incremental / `13.70 s` cold) | Not linked in `0.3.0` | Not run in `0.3.0` (SSH unreachable) | Untested | `cargo check --workspace --locked --target x86_64-unknown-freebsd` via `zig cc -target x86_64-freebsd-none` wrapper; serial hints `/dev/cuaU*` / `dialer` / `pkg`; SSH `kirpich@100.105.250.77:22` returned `Connection timed out` (`EXIT=255`) |
+| **NetBSD x86_64** | **cross-build** (`cargo check`) | Verified (`0.77 s` incremental / `13.84 s` cold) | Not linked in `0.3.0` | Not run | Untested | `cargo check --workspace --locked --target x86_64-unknown-netbsd` via `zig cc -target x86_64-netbsd-none` wrapper; serial hints `/dev/dtyU*`/`/dev/ttyU*`/`/dev/dty0*` / `pkgin`; no NetBSD host available |
+| **OpenBSD** | **not tested** | Not run (rustup target not installed) | Not built | Not run | Untested | Source-adapted only (`/dev/cuaU*`/`/dev/ttyU*`/`/dev/cua0*`, `dialer`, `pkg_add` hints); no OpenBSD host available |
+| **GNU/Hurd (`x86_64-gnu` / `i686-gnu`)** | **unsupported** (upstream crate blockers) | Blocked upstream | Not built | Not run | Untested | Host triple recognition (`x86_64-gnu`/`i686-gnu`), `/dev/com*` serial fallback scan, and Hurd hints added in EmbedIDE crates; blocked by **3 exact upstream `Cargo.lock` dependencies**: `serialport 4.10.1` (`compile_error!`), `nix 0.26.4` (missing `errno_location` for `hurd`), and `portable-pty 0.9.0` → `serial2 0.2.39` (`TIOCMBIS`/`TIOCMBIC`/`TIOCMGET` absent in `libc` Hurd); cross GCCs (`i686-gnu-gcc`/`x86_64-gnu-gcc`) also absent |
+
+## Languages, Build Systems, LSP, Simulation & Hardware (`0.3.0`)
+
+| Area | Verification Level | Exact Evidence | Remaining Gaps |
+|---|---|---|---|
+| **9 Host Languages (build + run)** | **Verified End-to-End** | C (`gcc`, `28.1 ms`), C++ (`g++ -std=c++20`, `289.3 ms`), Rust (`cargo --offline`, `86.3 ms`), Zig (`385.2 ms`), Fortran (`gfortran` module, `47.2 ms`, `FORTRAN_OK 42`), Python (`python3`, `10.7 ms`), Go (`2,465.7 ms`), Assembly NASM (`3.0 ms`) & GNU as (`1.8 ms`) | — |
+| **EmbedIDE Builds & Makefiles** | **Verified End-to-End** | `embed build` on Makefile C (`34.8 ms`), native Fortran multi-module (`166.6 ms`, `EMBED_FORTRAN_OK 42`), `embed project makefile` + `make run` Fortran (`MKF_OK`) | — |
+| **Live LSP & No-LSP Fallback** | **Verified via Real PTY** | Live completion verified with `clangd` (`strlen`), `rust-analyzer` (`rust-analyzer`), `zls` (`mem`); graceful offline fallback verified for Fortran (`alpha_sensor`), Python (`calibrate_gyro`), Go (`measureTemp`) | `gopls`, `pylsp`, `pyright`, `fortls` not installed on host (exercised via unit/mock LSP tests) |
+| **ARM Cortex-M4 / M0+ & RISC-V 32** | **Cross-Compiled & Validated** | `bench-competitive.py` scenarios #2 & #18 (`rust-cortex-m` `thumbv7em-none-eabihf`, `c-cortex-m` `stm32f407vg`, `c-riscv` `qemu-virt-rv32`, all `valid: true`) | `arm-none-eabi-gcc`, `riscv64-elf-gcc`, `avr-gcc` not installed; not run on physical boards |
+| **AVR (`c-avr` template)** | **Template Validated Only** | Template generation and unit tests pass | `avr-gcc` not installed; no ELF compiled |
+| **Debugging (`GDB/MI` & QEMU-mode RSP)** | **Live Host GDB + Loopback RSP Verified** | Real `/usr/bin/gdb` MI2 + loopback GDB-RSP stub (`services.rs`) + `debug_qemu` TUI command | `qemu-system-arm`, `qemu-system-riscv32`, `qemu-arm`, `qemu-x86_64`, `openocd` not installed |
+| **Physical Hardware (SWD/JTAG/UART)** | **Unverified (`hardwareVerified: false`)** | Explicit confirmation gates enforced | No physical MCU board or probe attached |

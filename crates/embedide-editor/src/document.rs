@@ -157,6 +157,7 @@ pub struct EditorState {
     pub(crate) eol: &'static str,
     pub(crate) closed: bool,
     pub(crate) indent: crate::indent::IndentStyle,
+    pub(crate) last_search_info: Option<(usize, usize)>,
     initial_unsaved: bool,
     undo: VecDeque<CursorChange>,
     redo: Vec<CursorChange>,
@@ -190,6 +191,7 @@ impl EditorState {
             eol,
             closed: false,
             indent: crate::indent::IndentStyle::default(),
+            last_search_info: None,
             initial_unsaved,
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -204,9 +206,62 @@ impl EditorState {
     pub fn cursor(&self) -> usize {
         self.cursor
     }
-    /// Desired Unicode scalar column retained through shorter lines.
+    /// Desired display-cell column retained through shorter lines.
     pub fn preferred_column(&self) -> Option<usize> {
         self.preferred
+    }
+    /// 1-based match index and total count from the last literal search, if any.
+    pub fn last_search_info(&self) -> Option<(usize, usize)> {
+        self.last_search_info
+    }
+    /// Matching bracket pair byte offsets `(open, close)` around the cursor, if any.
+    pub fn matching_bracket_pair(&self) -> Option<(usize, usize)> {
+        crate::motion::matching_bracket(&self.buffer, &self.lines, self.cursor)
+            .ok()
+            .flatten()
+    }
+    /// Latest search pattern (if any), for highlighting matches in the viewport.
+    pub fn last_search_pattern(&self) -> Option<&str> {
+        self.searches.back().map(|e| e.pattern.as_str())
+    }
+    /// Substitute `pattern` with `replacement` in the whole buffer (`all_lines = true`)
+    /// or on the current line (`all_lines = false`). Runs as one undoable transaction.
+    pub fn substitute(
+        &mut self,
+        pattern: &str,
+        replacement: &str,
+        global: bool,
+        all_lines: bool,
+    ) -> Result<usize, EditorError> {
+        if pattern.is_empty() {
+            return Err(EditorError::NoSearch);
+        }
+        let range = if all_lines {
+            0..self.buffer.byte_len()
+        } else {
+            let row = self.lines.row(self.cursor);
+            self.lines.start(row)..self.lines.end(row, &self.buffer)
+        };
+        let original = self.buffer.slice(range.clone())?;
+        let (updated, count) = if all_lines && !global {
+            // Per-line single replace (Vim `:%s/a/b/` semantics).
+            let mut out = String::with_capacity(original.len());
+            let mut total = 0usize;
+            for chunk in original.split_inclusive('\n') {
+                let (rep, n) = crate::search::replace_in_text(chunk, pattern, replacement, false);
+                out.push_str(&rep);
+                total += n;
+            }
+            (out, total)
+        } else {
+            crate::search::replace_in_text(&original, pattern, replacement, global)
+        };
+        if count == 0 {
+            return Err(EditorError::SearchNotFound(pattern.into()));
+        }
+        let next_cursor = range.start.min(range.start + updated.len());
+        self.replace(range, &updated, next_cursor, false)?;
+        Ok(count)
     }
     /// Bound path, or None for an untitled document.
     pub fn path(&self) -> Option<&Path> {

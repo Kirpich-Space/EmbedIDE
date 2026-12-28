@@ -352,12 +352,15 @@ fn elf_overflow_offsets_short_disasm_args_and_utf8_pattern_escapes_never_panic()
         kind: "EXEC".into(),
         machine: "x86-64".into(),
         machine_id: 62,
+        flags: 0,
         osabi: 0,
         entry: 0,
+        interp: None,
         segments: vec![elf::Segment {
             kind: "LOAD".into(),
             offset: u64::MAX - 2,
             vaddr: u64::MAX - 10,
+            paddr: u64::MAX - 10,
             filesz: 100,
             memsz: 100,
             flags: "R-X".into(),
@@ -371,6 +374,8 @@ fn elf_overflow_offsets_short_disasm_args_and_utf8_pattern_escapes_never_panic()
             size: 100,
         }],
         symbols: Vec::new(),
+        relocations: Vec::new(),
+        dwarf_sections: Vec::new(),
         notes: Vec::new(),
     };
     assert!(e.section_at(u64::MAX - 1).is_some());
@@ -434,7 +439,12 @@ fn builtin_disassembler_decodes_x86_64_elf_in_att_and_intel_without_external_too
     // ET_REL (.o) object file: symbol at offset 0 must still be emitted and scoped to its section.
     let src = d.0.join("obj.c");
     let obj = d.0.join("obj.o");
-    std::fs::write(&src, "int first_fn(int x) { return x + 1; }\n").unwrap();
+    std::fs::write(
+        &src,
+        "__attribute__((section(\".text.alpha\"))) int alpha_fn(int x) { return x + 1; }\n\
+         __attribute__((section(\".text.beta\"))) int beta_fn(int x) { return x * 2; }\n",
+    )
+    .unwrap();
     let status = Command::new("gcc")
         .args(["-O0", "-c", "-o"])
         .arg(&obj)
@@ -443,12 +453,30 @@ fn builtin_disassembler_decodes_x86_64_elf_in_att_and_intel_without_external_too
     if status.is_ok_and(|s| s.success()) {
         let rel = elf::read(&obj).unwrap();
         let listing = disasm::disassemble_builtin(&rel, &obj, true).unwrap();
-        let sym = listing
+        let a = listing
             .lines
             .iter()
-            .find(|l| l.kind == disasm::Kind::Symbol && l.text == "first_fn")
-            .expect("first_fn at offset 0 in ET_REL");
-        assert_eq!(sym.addr, Some(0));
+            .position(|l| l.kind == disasm::Kind::Symbol && l.text == "alpha_fn")
+            .expect("alpha_fn in ET_REL");
+        let b = listing
+            .lines
+            .iter()
+            .position(|l| l.kind == disasm::Kind::Symbol && l.text == "beta_fn")
+            .expect("beta_fn in ET_REL");
+        assert_eq!(listing.lines[a].addr, Some(0));
+        assert_eq!(listing.lines[b].addr, Some(0));
+        let alpha_sec = listing.lines[..a]
+            .iter()
+            .rev()
+            .find(|l| l.kind == disasm::Kind::Section)
+            .expect("alpha section");
+        let beta_sec = listing.lines[..b]
+            .iter()
+            .rev()
+            .find(|l| l.kind == disasm::Kind::Section)
+            .expect("beta section");
+        assert_eq!(alpha_sec.text, ".text.alpha");
+        assert_eq!(beta_sec.text, ".text.beta");
     }
 
     // Crafted ELF whose section address wraps past u64::MAX must never panic.
@@ -460,8 +488,10 @@ fn builtin_disassembler_decodes_x86_64_elf_in_att_and_intel_without_external_too
         kind: "EXEC".into(),
         machine: "x86-64".into(),
         machine_id: 62,
+        flags: 0,
         osabi: 0,
         entry: 0,
+        interp: None,
         segments: Vec::new(),
         sections: vec![elf::Section {
             name: ".text".into(),
@@ -472,6 +502,8 @@ fn builtin_disassembler_decodes_x86_64_elf_in_att_and_intel_without_external_too
             size: 16,
         }],
         symbols: Vec::new(),
+        relocations: Vec::new(),
+        dwarf_sections: Vec::new(),
         notes: Vec::new(),
     };
     let wrapped = disasm::disassemble_builtin(&crafted, &raw, true).unwrap();
@@ -479,4 +511,109 @@ fn builtin_disassembler_decodes_x86_64_elf_in_att_and_intel_without_external_too
         .lines
         .iter()
         .any(|l| l.kind == disasm::Kind::Instruction && l.text == "nop"));
+}
+
+#[test]
+fn adversarial_elf_dwarf_and_firmware_validation_never_panic() {
+    use embedide_core::binintel::{parse_linker_map, validate_firmware, MemoryLimits};
+
+    // 1. Truncated headers (< 64 bytes)
+    assert!(elf::parse(b"\x7fELF\x02\x01\x01").is_err());
+    assert!(elf::parse(&[0u8; 0]).is_err());
+
+    // 2. Crafted ELF64 with huge e_phoff/e_shoff, sh_entsize = 0, bad e_shstrndx
+    let mut bad = vec![0u8; 128];
+    bad[..4].copy_from_slice(b"\x7fELF");
+    bad[4] = 2; // ELF64
+    bad[5] = 1; // LE
+    bad[6] = 1; // version
+    bad[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    bad[18..20].copy_from_slice(&62u16.to_le_bytes()); // x86-64
+    bad[32..40].copy_from_slice(&u64::MAX.to_le_bytes()); // e_phoff
+    bad[40..48].copy_from_slice(&64u64.to_le_bytes()); // e_shoff
+    bad[54..56].copy_from_slice(&56u16.to_le_bytes()); // phentsize
+    bad[56..58].copy_from_slice(&10u16.to_le_bytes()); // phnum
+    bad[58..60].copy_from_slice(&64u16.to_le_bytes()); // shentsize
+    bad[60..62].copy_from_slice(&1u16.to_le_bytes()); // shnum
+    bad[62..64].copy_from_slice(&99u16.to_le_bytes()); // out-of-bounds e_shstrndx
+                                                       // Single section header with SHT_SYMTAB (2) and sh_entsize = 0
+    bad[68..72].copy_from_slice(&2u32.to_le_bytes());
+    let parsed_bad = elf::parse(&bad).unwrap();
+    assert!(!parsed_bad.notes.is_empty());
+
+    // 3. Corrupted .debug_info version/length must never panic
+    let dwarf_elf = elf::Elf {
+        class: 32,
+        little: true,
+        kind: "EXEC".into(),
+        machine: "ARM".into(),
+        machine_id: 40,
+        flags: 0,
+        osabi: 0,
+        entry: 0x0800_0041,
+        interp: None,
+        segments: Vec::new(),
+        sections: vec![
+            elf::Section {
+                name: ".debug_info".into(),
+                kind: "PROGBITS".into(),
+                flags: String::new(),
+                addr: 0,
+                offset: 0,
+                size: 16,
+            },
+            elf::Section {
+                name: ".isr_vector".into(),
+                kind: "PROGBITS".into(),
+                flags: "A".into(),
+                addr: 0x0800_0000,
+                offset: 16,
+                size: 8,
+            },
+        ],
+        symbols: Vec::new(),
+        relocations: Vec::new(),
+        dwarf_sections: vec![".debug_info".into()],
+        notes: Vec::new(),
+    };
+    let mut raw = vec![0xFFu8; 16]; // bogus 64-bit DWARF length
+    raw.extend_from_slice(&0x2001_0000u32.to_le_bytes()); // aligned SP
+    raw.extend_from_slice(&0x0800_0041u32.to_le_bytes()); // Thumb reset vector
+    let dsum = elf::inspect_dwarf(&dwarf_elf, &raw);
+    assert_eq!(dsum.total_bytes, 16);
+    assert!(dsum.versions.is_empty());
+
+    // 4. Valid Cortex-M vector table passes validation
+    let limits = MemoryLimits {
+        flash_bytes: Some(1024),
+        ram_bytes: Some(1024),
+        source: "test.ld".into(),
+    };
+    let ok = validate_firmware(&dwarf_elf, &raw, Some(&limits));
+    assert!(ok.valid, "{ok:?}");
+    assert!(ok.vector_table.as_ref().unwrap().sp_aligned_8);
+    assert!(ok.vector_table.as_ref().unwrap().reset_is_thumb);
+
+    // 5. Misaligned SP + non-Thumb reset vector + zero entry fails validation
+    let mut bad_vec = vec![0u8; 16];
+    bad_vec.extend_from_slice(&0x2001_0004u32.to_le_bytes()); // misaligned SP
+    bad_vec.extend_from_slice(&0x0800_0040u32.to_le_bytes()); // lacks Thumb bit
+    let mut bad_fw_elf = dwarf_elf.clone();
+    bad_fw_elf.entry = 0;
+    let bad_res = validate_firmware(&bad_fw_elf, &bad_vec, None);
+    assert!(!bad_res.valid);
+    assert!(bad_res.errors.len() >= 3, "{bad_res:?}");
+
+    // 6. Relocation symbolic naming
+    assert_eq!(elf::relocation_name(62, 4), "R_X86_64_PLT32");
+    assert_eq!(elf::relocation_name(40, 10), "R_ARM_THM_CALL");
+    assert_eq!(elf::relocation_name(243, 18), "R_RISCV_CALL");
+
+    // 7. Discarded input sections in GNU ld map
+    let map = parse_linker_map(
+        "Memory Configuration\nFLASH 0x08000000 0x00010000 xr\n\nDiscarded input sections\n .text.unused 0x0 0x10 a.o\n .rodata.old 0x0 0x8 b.o\n\nLinker script and memory map\n .text.main 0x08000000 0x20 main.o\n",
+    );
+    assert_eq!(map.regions.len(), 1);
+    assert_eq!(map.discarded_sections, 2);
+    assert_eq!(map.objects.len(), 1);
 }

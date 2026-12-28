@@ -32,6 +32,9 @@ fn selected(state: &EditorState) -> Result<(Range<usize>, SelectionKind), Editor
         state
             .lines
             .lines(state.lines.row(start), state.lines.row(end), &state.buffer)
+    } else if state.lines.start(state.lines.row(start)) == start && start == end {
+        // Single-char Visual on an empty line must not consume the line terminator.
+        start..end
     } else {
         start..next_unit(&state.buffer, end)?
     };
@@ -79,8 +82,19 @@ fn apply_range(
     if changing {
         state.begin_group();
     }
-    let cursor = range.start;
-    state.replace(range, "", cursor, changing)?;
+    // Preserve leading indentation on `cc` when auto-indent is enabled.
+    let (replacement, cursor) = if changing && kind == SelectionKind::Line && state.indent.auto {
+        let first_row = state.lines.row(range.start);
+        if let Ok((_, ws, _)) = indent::line_indent(state, first_row) {
+            let len = ws.len();
+            (ws, range.start + len)
+        } else {
+            (String::new(), range.start)
+        }
+    } else {
+        (String::new(), range.start)
+    };
+    state.replace(range, &replacement, cursor, changing)?;
     state.unnamed = Some(Register { text, kind });
     state.selection = None;
     Ok(())
@@ -103,7 +117,13 @@ fn shift_row(
         return Ok(());
     }
     let cursor = if state.lines.row(state.cursor) != row {
-        state.cursor
+        // Keep cursor on the same logical character when shifting lines above it.
+        if range.end <= state.cursor {
+            let shifted = state.cursor + new.len() - whitespace.len();
+            shifted.min(state.buffer.byte_len() + new.len() - whitespace.len())
+        } else {
+            state.cursor
+        }
     } else if state.cursor <= range.end {
         range.start + new.len()
     } else {
@@ -120,12 +140,20 @@ fn shift_rows(
     last: usize,
     dedent: bool,
 ) -> Result<(), EditorError> {
+    // Move cursor to the start of `first` before iterating downward-to-upward so
+    // edits below/above never strand `state.cursor` past EOF or inside a UTF-8 char.
+    let anchor_cursor = state.cursor;
+    let first_start = state.lines.start(first);
+    state.cursor = first_start;
     state.begin_group();
     let result = (first..=last)
         .rev()
         .try_for_each(|row| shift_row(state, row, dedent, false));
     state.finish_group();
-    result?;
+    if let Err(err) = result {
+        state.cursor = state.lines.clamp(anchor_cursor, false, &state.buffer)?;
+        return Err(err);
+    }
     let target = state.lines.first_nonblank(first, &state.buffer)?;
     state.cursor = state.lines.clamp(target, false, &state.buffer)?;
     state.preferred = None;
@@ -263,9 +291,10 @@ fn run_search(
     } else {
         query
     };
-    let offset = search::find(&state.buffer, &pattern, state.cursor, backward, count)?;
-    state.cursor = state.lines.clamp(offset, false, &state.buffer)?;
+    let found = search::find(&state.buffer, &pattern, state.cursor, backward, count)?;
+    state.cursor = state.lines.clamp(found.offset, false, &state.buffer)?;
     state.preferred = None;
+    state.last_search_info = Some((found.index, found.total));
     if let Some(selection) = &mut state.selection {
         selection.head = state.cursor;
     }
@@ -285,7 +314,7 @@ pub(crate) fn execute(
 ) -> Result<Effect, EditorError> {
     match action {
         Action::Move { motion, count } => {
-            let (cursor, preferred) = motion::resolve(
+            let (cursor, preferred) = motion::resolve_with_tab(
                 &state.buffer,
                 &state.lines,
                 state.cursor,
@@ -293,6 +322,7 @@ pub(crate) fn execute(
                 motion,
                 count,
                 was_insert,
+                state.indent.width,
             )?;
             if was_insert {
                 state.finish_group();
@@ -314,13 +344,77 @@ pub(crate) fn execute(
             state.preferred = None;
         }
         Action::InsertText(text) => {
+            // Preserve literal `\r\n` (contract tested by `bracketed_paste_is_literal`),
+            // while normalizing standalone `\r` (not followed by `\n`) to `\n`.
+            let normalized = if text.contains('\r') {
+                let mut out = String::with_capacity(text.len());
+                let mut chars = text.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '\r' && chars.peek() != Some(&'\n') {
+                        out.push('\n');
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out
+            } else {
+                text
+            };
+            if normalized.len() > 64 * 1024 * 1024 {
+                return Err(EditorError::EditTooLarge);
+            }
             state.begin_group();
-            state.replace(
-                state.cursor..state.cursor,
-                &text,
-                state.cursor + text.len(),
-                true,
-            )?;
+            // Auto-pairs & quote skip-over for single-char typing when enabled.
+            if state.indent.auto_pairs && normalized.len() == 1 {
+                let ch = normalized.as_bytes()[0];
+                let next_byte = state.buffer.byte_at(state.cursor);
+                let prev_char = if state.cursor > 0 {
+                    state
+                        .buffer
+                        .previous_grapheme(state.cursor)
+                        .ok()
+                        .and_then(|p| state.buffer.char_at(p).ok().flatten())
+                } else {
+                    None
+                };
+                if matches!(ch, b'"' | b'\'') && next_byte == Some(ch) {
+                    // Skip over existing closing quote.
+                    state.cursor += 1;
+                    state.preferred = None;
+                    return Ok(Effect::Applied);
+                }
+                let next_is_word =
+                    next_byte.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
+                let prev_is_word = prev_char.is_some_and(|c| c.is_alphanumeric() || c == '_');
+                let pair = match ch {
+                    b'(' if !next_is_word => Some("()"),
+                    b'[' if !next_is_word => Some("[]"),
+                    b'{' if !next_is_word => Some("{}"),
+                    b'"' if !next_is_word && !prev_is_word => Some("\"\""),
+                    b'\'' if !next_is_word && !prev_is_word => {
+                        // Do not auto-close Rust lifetimes (`&'a`, `<'a`) or contractions.
+                        let lang = indent::language(state);
+                        if matches!(lang, crate::syntax::Language::Rust)
+                            && matches!(prev_char, Some('&' | '<' | ',' | '(' | ' '))
+                        {
+                            None
+                        } else {
+                            Some("''")
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(both) = pair {
+                    let at = state.cursor;
+                    state.replace(at..at, both, at + 1, true)?;
+                    return Ok(Effect::Applied);
+                }
+            }
+            let next = state
+                .cursor
+                .checked_add(normalized.len())
+                .ok_or(EditorError::EditTooLarge)?;
+            state.replace(state.cursor..state.cursor, &normalized, next, true)?;
         }
         Action::InsertNewline => {
             state.begin_group();
@@ -349,6 +443,11 @@ pub(crate) fn execute(
         }
         Action::TypeCloser(closer) => {
             state.begin_group();
+            if state.indent.auto_pairs && state.buffer.byte_at(state.cursor) == Some(closer as u8) {
+                state.cursor += 1;
+                state.preferred = None;
+                return Ok(Effect::Applied);
+            }
             if let Some((range, whitespace)) = indent::closer(state, closer)? {
                 let cursor = range.start + whitespace.len();
                 state.replace(range, &whitespace, cursor, true)?;
@@ -377,7 +476,27 @@ pub(crate) fn execute(
             if state.cursor > 0 {
                 state.begin_group();
                 let start = previous_unit(&state.buffer, state.cursor)?;
-                state.replace(start..state.cursor, "", start, true)?;
+                // Smart backspace: remove both halves of an empty `()`, `[]`, `{}`, `""`, `''`.
+                let end = if state.indent.auto_pairs && state.cursor - start == 1 {
+                    let prev = state.buffer.byte_at(start);
+                    let next = state.buffer.byte_at(state.cursor);
+                    let is_pair = matches!(
+                        (prev, next),
+                        (Some(b'('), Some(b')'))
+                            | (Some(b'['), Some(b']'))
+                            | (Some(b'{'), Some(b'}'))
+                            | (Some(b'"'), Some(b'"'))
+                            | (Some(b'\''), Some(b'\''))
+                    );
+                    if is_pair {
+                        state.cursor + 1
+                    } else {
+                        state.cursor
+                    }
+                } else {
+                    state.cursor
+                };
+                state.replace(start..end, "", start, true)?;
             }
         }
         Action::DeleteForward(count) => {
@@ -441,7 +560,7 @@ pub(crate) fn execute(
             let target = if motion == Motion::WordForward {
                 motion::operator_word_forward(&state.buffer, &state.lines, state.cursor, count)?
             } else {
-                motion::resolve(
+                motion::resolve_with_tab(
                     &state.buffer,
                     &state.lines,
                     state.cursor,
@@ -449,6 +568,7 @@ pub(crate) fn execute(
                     motion,
                     count,
                     true,
+                    state.indent.width,
                 )?
                 .0
             };
@@ -463,7 +583,16 @@ pub(crate) fn execute(
             } else {
                 let start = state.cursor.min(target);
                 let mut end = state.cursor.max(target);
-                if matches!(motion, Motion::WordEnd) {
+                if matches!(
+                    motion,
+                    Motion::WordEnd
+                        | Motion::MatchingBracket
+                        | Motion::FindChar {
+                            backward: false,
+                            ..
+                        }
+                ) && end < state.buffer.byte_len()
+                {
                     end = next_unit(&state.buffer, end)?;
                 }
                 // LineEnd resolve uses an insertion endpoint already excluding EOL.
@@ -489,6 +618,57 @@ pub(crate) fn execute(
         Action::VisualOperator(operator) => {
             let (range, kind) = selected(state)?;
             apply_range(state, operator, range, kind, true)?;
+        }
+        Action::JoinLines { count } => {
+            state.begin_group();
+            let steps = count.saturating_sub(1).max(1);
+            for _ in 0..steps {
+                let row = state.lines.row(state.cursor);
+                if row + 1 >= state.lines.count() {
+                    break;
+                }
+                let end = state.lines.end(row, &state.buffer);
+                let next_start = state.lines.start(row + 1);
+                let next_nb = state.lines.first_nonblank(row + 1, &state.buffer)?;
+                let next_end = state.lines.end(row + 1, &state.buffer);
+                let sep = if end > state.lines.start(row) && next_nb < next_end {
+                    " "
+                } else {
+                    ""
+                };
+                if next_nb > end && next_start > end {
+                    state.replace(end..next_nb, sep, end, false)?;
+                }
+            }
+            state.finish_group();
+        }
+        Action::SwapVisualEnds => {
+            if let Some(sel) = &mut state.selection {
+                std::mem::swap(&mut sel.anchor, &mut sel.head);
+                state.cursor = sel.head;
+                state.preferred = None;
+            }
+        }
+        Action::VisualPaste { .. } => {
+            let reg = state
+                .unnamed
+                .as_ref()
+                .ok_or(EditorError::EmptyRegister)?
+                .clone();
+            let (range, kind) = selected(state)?;
+            let replaced = state.buffer.slice(range.clone())?;
+            let insert_text = if kind == SelectionKind::Line && !reg.text.ends_with('\n') {
+                format!("{}{}", reg.text, state.eol)
+            } else {
+                reg.text
+            };
+            let cursor = range.start;
+            state.replace(range, &insert_text, cursor, false)?;
+            state.unnamed = Some(Register {
+                text: replaced,
+                kind,
+            });
+            state.selection = None;
         }
         Action::Paste { before, count } => paste(state, before, count)?,
         Action::Undo(count) => restore_history(state, count, false)?,

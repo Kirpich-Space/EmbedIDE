@@ -600,7 +600,8 @@ pub fn render(
                     let _ = writeln!(out, "\t$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c {rel} -o {obj}");
                 }
                 SrcKind::Nasm => {
-                    let _ = writeln!(out, "\t$(NASM) -f elf64 {rel} -o {obj}");
+                    let fmt = nasm_format(manifest);
+                    let _ = writeln!(out, "\t$(NASM) -f {fmt} {rel} -o {obj}");
                 }
                 SrcKind::Fortran | SrcKind::Rust | SrcKind::Zig | SrcKind::R => unreachable!(),
             }
@@ -616,6 +617,21 @@ pub fn render(
     write_help(&mut out);
 
     Ok((out, language, rel_sources))
+}
+
+fn nasm_format(manifest: Option<&Manifest>) -> &'static str {
+    let is_32bit = match manifest.and_then(|m| m.target.triple.as_deref()) {
+        Some(triple) => {
+            let t = triple.to_ascii_lowercase();
+            t.contains("i386") || t.contains("i686") || t.contains("x86-") || t.contains("x86_32")
+        }
+        None => std::env::consts::ARCH == "x86",
+    };
+    if is_32bit {
+        "elf32"
+    } else {
+        "elf64"
+    }
 }
 
 fn write_help(out: &mut String) {
@@ -746,6 +762,10 @@ mod tests {
         let fgen = write(&fdir, Some(&fm), &MakefileOptions::default()).unwrap();
         let mk_text = std::fs::read_to_string(&fgen.path).unwrap();
         assert!(
+            mk_text.contains("FC = gfortran"),
+            "Fortran FC must override GNU make's built-in f77 default:\n{mk_text}"
+        );
+        assert!(
             mk_text.contains(
                 "$(OBJ_DIR)/src__a_main.f90.o: src/a_main.f90 $(OBJ_DIR)/src__z_mod.f90.o"
             ),
@@ -789,6 +809,29 @@ mod tests {
         let text = std::fs::read_to_string(&gen.path).unwrap();
         assert!(text.contains("RSCRIPT ?= Rscript"));
         assert!(text.contains("parse(file=commandArgs(trailingOnly=TRUE)[1])"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiler_vars_allow_env_override_and_nasm_format_follows_target() {
+        let dir = std::env::temp_dir().join(format!("embedide-mk-nasm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/boot.asm"), "global _start\n_start:\n").unwrap();
+        std::fs::write(dir.join("src/helper.cpp"), "int f() { return 0; }\n").unwrap();
+        std::fs::write(dir.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+
+        let mut m = Manifest::new("asmdemo", Language::C, BuildKind::Native);
+        m.target.triple = Some("i686-unknown-linux-gnu".into());
+        let (mk32, _, _) = render(&dir, Some(&m), "debug").unwrap();
+        assert!(mk32.contains("CC = cc"), "{mk32}");
+        assert!(mk32.contains("CXX = c++"), "{mk32}");
+        assert!(mk32.contains("$(NASM) -f elf32 src/boot.asm"), "{mk32}");
+
+        m.target.triple = Some("x86_64-unknown-linux-gnu".into());
+        let (mk64, _, _) = render(&dir, Some(&m), "debug").unwrap();
+        assert!(mk64.contains("$(NASM) -f elf64 src/boot.asm"), "{mk64}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
