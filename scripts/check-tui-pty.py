@@ -147,9 +147,11 @@ class FullscreenContracts(unittest.TestCase):
         terminal.until(b"Insert ")
         text = ":q!\n猫"
         terminal.send(b"\x1b[200~" + text.encode() + b"\x1b[201~")
-        # The C file is syntax-highlighted, so ":q!" is split by colour codes;
-        # the second pasted line shows the paste reached the buffer.
-        terminal.until(" 2 猫".encode())
+        # The C file is syntax-highlighted, so ":q!" is split by colour codes
+        # and the new 0.3.0 gutter styles the line number separately from the
+        # buffer text. Wait for the second line number, then its content.
+        terminal.until(b" 2 ")
+        terminal.until("猫".encode())
         self.escape(terminal)
         terminal.send(b":wq\r")
         self.finish(terminal)
