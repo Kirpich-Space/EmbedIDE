@@ -224,6 +224,9 @@ pub struct Manifest {
     /// `[tasks.<name>]` workflow DAG definitions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tasks: BTreeMap<String, WorkflowTask>,
+    /// Code-selecting variables dropped by [`Manifest::parse`].
+    #[serde(skip)]
+    ignored_env: Vec<String>,
 }
 
 /// Variables that make a process load code or run programs chosen by whoever sets them (the dynamic
@@ -372,15 +375,41 @@ impl Manifest {
             debug: None,
             install: InstallSection::default(),
             tasks: BTreeMap::new(),
+            ignored_env: Vec::new(),
         }
     }
 
-    /// Parse and validate manifest text.
+    /// Parse and validate manifest text. Variables that choose which code a process runs are
+    /// dropped from `[env]` and task environments, see [`Manifest::ignored_env`].
     pub fn parse(text: &str) -> Result<Self> {
-        let m: Self =
+        let mut m: Self =
             toml::from_str(text).map_err(|e| Error(format!("Invalid {MANIFEST_FILE}: {e}")))?;
         m.validate()?;
+        m.drop_code_selectors();
         Ok(m)
+    }
+
+    /// Settings dropped while parsing, such as `env.CC` or `tasks.test.env.PYTHONPATH`.
+    pub fn ignored_env(&self) -> &[String] {
+        &self.ignored_env
+    }
+
+    fn drop_code_selectors(&mut self) {
+        let ignored = &mut self.ignored_env;
+        let mut strip = |prefix: &str, env: &mut BTreeMap<String, String>| {
+            env.retain(|name, _| {
+                let drop = embedide_project::selects_code(name);
+                if drop {
+                    // A TOML key may hold control characters; never echo them.
+                    ignored.push(format!("{prefix}.{}", name.escape_debug()));
+                }
+                !drop
+            });
+        };
+        strip("env", &mut self.env);
+        for (task, t) in &mut self.tasks {
+            strip(&format!("tasks.{task}.env"), &mut t.env);
+        }
     }
 
     /// Read `<root>/embedide.toml`; `Ok(None)` when absent.
@@ -607,6 +636,9 @@ impl Manifest {
             .filter(|k| crate::looks_secret(k))
             .map(|k| format!("env.{k} looks like a credential; prefer setting it in your shell, not in {MANIFEST_FILE}"))
             .collect();
+        out.extend(self.ignored_env.iter().map(|k| {
+            format!("{k} is ignored: it chooses which code runs, so a project must not set it; set it in your shell")
+        }));
         let flags = self
             .build
             .flags
@@ -715,6 +747,30 @@ mod tests {
         ok.env.insert("CFLAGS_EXTRA".into(), "-O2".into());
         ok.env.insert("PKG_CONFIG_PATH".into(), "/opt/pc".into());
         assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn code_selecting_variables_are_dropped_and_reported() {
+        let text = "schema = 1\n[project]\nname = \"d\"\nlanguage = \"c\"\n[profiles.debug]\n\
+            [env]\nCC = \"./cc\"\nRUSTC_WRAPPER = \"./wrap\"\nHOME = \".\"\n\"CARGO_\\u001b\" = \"x\"\n\
+            SDK_ROOT = \"/opt/sdk\"\n\
+            [tasks.t]\nprogram = \"make\"\n[tasks.t.env]\nPYTHONPATH = \".\"\nMODE = \"1\"\n";
+        let m = Manifest::parse(text).unwrap();
+        assert_eq!(m.env.keys().collect::<Vec<_>>(), ["SDK_ROOT"]);
+        assert_eq!(m.tasks["t"].env.keys().collect::<Vec<_>>(), ["MODE"]);
+        assert_eq!(
+            m.ignored_env(),
+            [
+                "env.CARGO_\\u{1b}",
+                "env.CC",
+                "env.HOME",
+                "env.RUSTC_WRAPPER",
+                "tasks.t.env.PYTHONPATH",
+            ]
+        );
+        let warnings = m.warnings();
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.starts_with("env.CC is ignored")));
     }
 
     #[test]

@@ -173,9 +173,9 @@ Requests count against that CLI's plan and limits, not an API key. Not logged in
 | File | Scope |
 |---|---|
 | `embedide.toml` | project: language, build system, toolchains, flags, profiles ([reference](embedide-toml.md)) |
-| `embedide.json` → `native` | IDE per project: `theme` (mono/dark/light), `tab_width`, `indent`, `completion`, `keys`, `mouse`, `targets`, `serial`, `debug`, `tasks`, `tools`, `environment` |
+| `embedide.json` → `native` | IDE per project: `theme` (mono/dark/light), `tab_width`, `indent`, `completion`, `keys`, `mouse`, `targets`, `serial`, `debug`, `tasks`, `environment` (filtered) |
 | `embedide.local.json` | personal overrides of `native`, not meant for version control |
-| `~/.config/embedide/config.toml` | per user: preferred compilers, AI provider |
+| `~/.config/embedide/config.toml` | per user: preferred compilers, AI provider, `[native]` programs (tools, language servers, objdump) |
 
 All files are optional. Errors in them never stop the IDE: they are shown at startup and in
 `:settings`, and defaults are used. `:edit_project_config`, `:edit_user_config` open them; `:reload`

@@ -257,7 +257,7 @@ impl Assistant {
 
     /// Where the transcript starts in a panel `height` rows high.
     fn view_start(&self, lines: usize, height: usize) -> usize {
-        let body_h = height.saturating_sub(2);
+        let body_h = height.saturating_sub(3);
         let end = lines.saturating_sub(self.scroll.min(lines));
         end.saturating_sub(body_h)
     }
@@ -280,7 +280,7 @@ impl Assistant {
     fn cell_at(&self, x: usize, y: usize, width: usize, height: usize) -> (usize, usize) {
         let lines = self.transcript_lines(width);
         let start = self.view_start(lines.len(), height);
-        let row = y.saturating_sub(1).min(height.saturating_sub(3));
+        let row = y.saturating_sub(1).min(height.saturating_sub(4));
         let line = (start + row).min(lines.len().saturating_sub(1));
         (line, x.min(width.saturating_sub(1)))
     }
@@ -289,7 +289,8 @@ impl Assistant {
     /// press was in the transcript (a selection started).
     pub fn mouse_down(&mut self, x: usize, y: usize, width: usize, height: usize) -> bool {
         self.sel = None;
-        if height < 3 || y == 0 {
+        // Header, transcript, separator, input.
+        if height < 4 || y == 0 || y + 2 == height {
             return false;
         }
         if y + 1 >= height {
@@ -323,12 +324,12 @@ impl Assistant {
         // Dragging past the top or bottom edge scrolls the transcript.
         if y < 1 {
             self.scroll(1);
-        } else if y as usize + 2 > height {
+        } else if y as usize + 3 > height {
             self.scroll(-1);
         }
         let x = x.max(0) as usize;
         let y = y.max(1) as usize;
-        sel.head = self.cell_at(x, y.min(height.saturating_sub(2)), width, height);
+        sel.head = self.cell_at(x, y.min(height.saturating_sub(3)), width, height);
         self.sel = Some(sel);
     }
 

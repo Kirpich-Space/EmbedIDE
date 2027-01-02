@@ -1,6 +1,7 @@
 //! AI assistant panel. All provider work is delegated to `embedide-ai`;
 //! requests run on a worker thread and stream into the transcript. Nothing
 //! is sent until the user presses Enter on a message or command.
+use super::chrome;
 use super::layout::{self, Row};
 use super::theme::{Paint, Role};
 use embedide_ai::{
@@ -248,17 +249,35 @@ impl Assistant {
         a.agent_mode = a.cfg.agent.mode == "agent";
         a.policy = a.cfg.agent.policy.parse().unwrap_or_default();
         let start = match a.cli_backend() {
-            Some(kind) => format!("Backend {} ({}). Type a message and press Enter; /help lists commands.", kind.id(), kind.name()),
-            None if a.provider.is_some() => format!("Backend {}. Type a message and press Enter; /help lists commands.", a.provider_label()),
-            None => "Choose a backend: /provider claude-code, /provider codex-cli, or /provider antigravity (agy) (your logged-in CLI, no API key), \
-or /provider anthropic|openai|moonshot|xai with an API key. /help lists commands."
-                .into(),
+            Some(kind) => format!(
+                "Backend {} ({}). Type a message and press Enter; /help lists commands.",
+                kind.id(),
+                kind.name()
+            ),
+            None if a.provider.is_some() => format!(
+                "Backend {}. Type a message and press Enter; /help lists commands.",
+                a.provider_label()
+            ),
+            None => String::new(),
         };
         a.note(
-            Kind::Info,
+            Kind::Meta,
             "AI is optional: editing and builds never need it.",
         );
-        a.note(Kind::Info, start);
+        if start.is_empty() {
+            for line in [
+                "Your logged-in CLI, no API key:",
+                "  /provider claude-code",
+                "  /provider codex-cli",
+                "  /provider antigravity (agy)",
+                "Or with an API key: /provider anthropic|openai|moonshot|xai",
+                "/help lists commands.",
+            ] {
+                a.note(Kind::Meta, line);
+            }
+        } else {
+            a.note(Kind::Meta, start);
+        }
         a
     }
 
@@ -1096,19 +1115,43 @@ or /provider anthropic|openai|moonshot|xai with an API key. /help lists commands
             None => self.provider_label(),
         };
         let state = self.activity().unwrap_or_else(|| self.state().to_string());
-        rows.push(layout::label(
-            &format!("{}AI · {who} · {state}", if focused { "> " } else { "" }),
-            width,
-            true,
-        ));
+        // Header, transcript, a separator, the input line.
+        let lead = if focused { "▸ " } else { " " };
+        let mut title = format!("{lead}AI · {who} · {state}");
+        if chrome::cells(&title) > width {
+            // Shorten the backend name, never the state.
+            let model = who.rsplit('/').next().unwrap_or(&who);
+            let room = width.saturating_sub(chrome::cells(lead) + chrome::cells(&state) + 8);
+            title = format!("{lead}AI · {} · {state}", chrome::clip(model, room.max(4)));
+        }
+        let mut header = layout::label(&title, width, false);
+        for run in &mut header.runs {
+            run.style = Some(if focused {
+                Role::Accent.into()
+            } else {
+                Role::Muted.into()
+            });
+            run.bold = focused;
+        }
+        rows.push(header);
+        if height == 1 {
+            return (rows, None);
+        }
         let lines = self.transcript_lines(width);
-        let body_h = height.saturating_sub(2);
+        let body_h = height.saturating_sub(3);
         let end = lines.len().saturating_sub(self.scroll.min(lines.len()));
         let start = end.saturating_sub(body_h);
         for (i, line) in lines[start..end].iter().enumerate() {
-            rows.push(self.selected_row(start + i, line));
+            let mut row = self.selected_row(start + i, line);
+            fill_diff_row(&mut row, width);
+            rows.push(row);
         }
-        rows.resize_with(height.saturating_sub(1), Row::default);
+        rows.resize_with(height.saturating_sub(2).max(1), Row::default);
+        if height >= 3 {
+            let mut separator = Row::default();
+            separator.push_styled(&"─".repeat(width), false, Some(Role::Border.into()));
+            rows.push(separator);
+        }
         // Input line: a prompt, the text (its tail when long), or a hint.
         let (first, last, cur) = self.input_window(width);
         let chars: Vec<char> = self.input.chars().collect();
@@ -1117,19 +1160,23 @@ or /provider anthropic|openai|moonshot|xai with an API key. /help lists commands
         input.push_styled("› ", false, Some(Role::Accent.into()));
         if visible.is_empty() {
             let hint = if self.approval_pending() {
-                "y allow · a allow similar · n deny · /cancel stops the agent".to_string()
+                if self.approval_scoped() {
+                    "y allow · a allow similar · n deny · /cancel stops the agent".to_string()
+                } else {
+                    "y allow · n deny · /cancel stops the agent".to_string()
+                }
             } else if self.run.is_some() {
                 "/cancel stops the agent (and every command it started)".to_string()
             } else if self.job.is_some() {
                 "/cancel stops the answer".to_string()
             } else if self.provider.is_none() {
-                "/provider claude-code, codex-cli or antigravity (agy)".to_string()
+                "/provider <name> to connect".to_string()
             } else if self.agent_active() {
                 format!("Task for the {who} agent · Enter runs · /mode chat · /help")
             } else {
                 format!("Message {who} · Enter sends · /agent <what to do> edits files · /help")
             };
-            let hint: String = hint.chars().take(width.saturating_sub(2)).collect();
+            let hint = chrome::clip(&hint, width.saturating_sub(3));
             input.push_styled(&hint, false, Some(Role::Muted.into()));
         } else {
             input.push(&visible, false);
@@ -1175,6 +1222,7 @@ or /provider anthropic|openai|moonshot|xai with an API key. /help lists commands
                     } else {
                         Role::Ai.into()
                     };
+                    // Calm headers: the speaker's name behind a thin bar.
                     out.push(vec![("▍".into(), Some(style)), (text.clone(), Some(style))]);
                 }
                 Kind::User => {
@@ -1195,6 +1243,7 @@ or /provider anthropic|openai|moonshot|xai with an API key. /help lists commands
                     for raw in text.lines() {
                         let fence = raw.trim_start().strip_prefix("```");
                         if let Some(lang) = fence {
+                            let lang = embedide_ai::cli::escape_terminal(lang);
                             code = !code;
                             let mark = if code {
                                 format!(
@@ -1270,8 +1319,8 @@ or /provider anthropic|openai|moonshot|xai with an API key. /help lists commands
                 Kind::Diff => {
                     for raw in text.lines() {
                         let style: Paint = match raw.as_bytes().first() {
-                            Some(b'+') if !raw.starts_with("+++") => Role::Success.into(),
-                            Some(b'-') if !raw.starts_with("---") => Role::Error.into(),
+                            Some(b'+') if !raw.starts_with("+++") => Role::DiffAdd.into(),
+                            Some(b'-') if !raw.starts_with("---") => Role::DiffRemove.into(),
                             Some(b'@') => Highlight::Preprocessor.into(),
                             _ => Role::Muted.into(),
                         };
@@ -1304,6 +1353,23 @@ or /provider anthropic|openai|moonshot|xai with an API key. /help lists commands
     }
 }
 
+/// Diff lines carry their background across the whole panel.
+fn fill_diff_row(row: &mut Row, width: usize) {
+    let diff = row.runs.iter().rev().find_map(|r| {
+        r.style
+            .filter(|s| matches!(s, Paint::Role(Role::DiffAdd | Role::DiffRemove)))
+    });
+    if let Some(style) = diff {
+        let used: usize = row
+            .runs
+            .iter()
+            .flat_map(|r| r.text.chars())
+            .map(|c| c.width().unwrap_or(0))
+            .sum();
+        row.push_styled(&" ".repeat(width.saturating_sub(used)), false, Some(style));
+    }
+}
+
 /// One display line: styled pieces.
 type Line = Vec<(String, Option<Paint>)>;
 
@@ -1316,6 +1382,9 @@ fn spinner(elapsed: Duration) -> char {
 /// Wrap `text` to `width` cells at spaces (a word longer than the line is
 /// split); continuation lines are indented like the first.
 fn wrap_into(out: &mut Vec<Line>, indent: &str, text: &str, style: Option<Paint>, width: usize) {
+    // Model and command text must not act on the terminal; tabs become plain spaces.
+    let text = embedide_ai::cli::escape_terminal(&text.replace('\t', "    ")).into_owned();
+    let text = text.replace('\n', " ");
     let cells = |t: &str| t.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>();
     let indent_w = cells(indent);
     let room = width.saturating_sub(indent_w).max(1);
@@ -1381,6 +1450,13 @@ mod usage_tests {
             .collect()
     }
 
+    #[test]
+    fn panel_lines_spell_out_control_and_bidi_characters() {
+        let mut out = Vec::new();
+        wrap_into(&mut out, "  ", "ok\x1b[2J\u{202e}x\ty", None, 80);
+        assert_eq!(out[0][1].0, "ok\\x1b[2J\\u{202e}x    y");
+    }
+
     /// The AI panel with a mock Claude Code agent and a disposable workspace.
     #[cfg(unix)]
     fn agent_fixture(name: &str) -> (Assistant, EditorContext, PathBuf) {
@@ -1390,6 +1466,16 @@ mod usage_tests {
     /// The AI panel with a mock `kind` (`claude` or `codex`) agent CLI.
     #[cfg(unix)]
     fn agent_fixture_for(kind: &str, name: &str) -> (Assistant, EditorContext, PathBuf) {
+        agent_fixture_running(kind, "edit", "workspace-write", name)
+    }
+
+    #[cfg(unix)]
+    fn agent_fixture_running(
+        kind: &str,
+        scenario: &str,
+        policy: &str,
+        name: &str,
+    ) -> (Assistant, EditorContext, PathBuf) {
         let backend = if kind == "codex" {
             "codex-cli"
         } else {
@@ -1410,7 +1496,7 @@ mod usage_tests {
         std::fs::write(
             &program,
             format!(
-                "#!/bin/sh\nexec python3 '{}' {kind} edit '{}' \"$@\"\n",
+                "#!/bin/sh\nexec python3 '{}' {kind} {scenario} '{}' \"$@\"\n",
                 script.display(),
                 dir.display()
             ),
@@ -1421,6 +1507,7 @@ mod usage_tests {
             provider: Some(backend.into()),
             ..AiConfig::default()
         };
+        cfg.agent.policy = policy.into();
         cfg.providers.insert(
             backend.into(),
             ProviderConfig {
@@ -1467,7 +1554,9 @@ mod usage_tests {
             shown.contains("approval needed"),
             "title shows the wait: {shown}"
         );
-        assert!(shown.contains("y allow · a allow similar"), "{shown}");
+        // Reading outside the workspace is asked every time.
+        assert!(shown.contains("y allow once · n deny"), "{shown}");
+        assert!(!shown.contains("allow similar"), "{shown}");
         assert_eq!(
             a.take_attention()
                 .as_deref()
@@ -1521,6 +1610,38 @@ mod usage_tests {
         a.submit(&ctx);
         let status = &a.transcript.iter().rev().nth(1).unwrap().1;
         assert!(status.contains("1 turn(s)"), "{status}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approvals_say_what_allow_similar_remembers_and_output_is_escaped() {
+        let (mut a, ctx, dir) =
+            agent_fixture_running("claude", "escape", "approval-required", "scope");
+        a.input = "/agent x".into();
+        a.submit(&ctx);
+        tick_until(&mut a, "the write", Assistant::approval_pending);
+        let shown = text(&a.rows(120, 200, true).0).join("\n");
+        assert!(
+            shown.contains("a remembers for this session: every file edit inside the workspace"),
+            "{shown}"
+        );
+        a.answer(embedide_ai::agent::Decision::Allow);
+        tick_until(&mut a, "the command", Assistant::approval_pending);
+        a.answer(embedide_ai::agent::Decision::Allow);
+        tick_until(&mut a, "the end", |a| !a.agent_running());
+        a.input = "/changes".into();
+        a.submit(&ctx);
+        a.input = "/review".into();
+        a.submit(&ctx);
+        let shown = text(&a.rows(120, 400, false).0).join("\n");
+        assert!(shown.contains("bad\\x1b[31m\\nname.c"), "{shown}");
+        assert!(
+            !shown
+                .chars()
+                .any(|c| matches!(c, '\x1b' | '\x07' | '\u{9b}' | '\u{202e}')),
+            "{shown:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1751,7 +1872,7 @@ mod usage_tests {
             "{lines:#?}"
         );
         assert!(lines.contains(&"  busy forever".to_string()));
-        // Styles: code green, diff + green and - red, notes grey.
+        // Styles: code in the string colour, diff lines with their own colours, notes muted.
         let style_of = |needle: &str| {
             rows.iter()
                 .flat_map(|r| r.runs.iter())
@@ -1759,11 +1880,12 @@ mod usage_tests {
                 .and_then(|x| x.style)
         };
         assert_eq!(style_of("for (;;)"), Some(Highlight::String.into()));
-        assert_eq!(style_of("+new"), Some(Role::Success.into()));
-        assert_eq!(style_of("-old"), Some(Role::Error.into()));
+        assert_eq!(style_of("+new"), Some(Role::DiffAdd.into()));
+        assert_eq!(style_of("-old"), Some(Role::DiffRemove.into()));
         assert_eq!(style_of("1.2 s"), Some(Role::Muted.into()));
-        // The empty input shows a hint.
+        // The empty input shows a hint, under a separator.
         assert!(lines.last().unwrap().starts_with("› "));
+        assert!(lines[lines.len() - 2].starts_with("───"));
     }
 
     #[test]

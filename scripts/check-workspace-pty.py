@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import shutil
 import struct
@@ -13,6 +14,7 @@ import tempfile
 import termios
 import time
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("line_pty", Path(__file__).with_name("check-terminal-pty.py"))
 driver = importlib.util.module_from_spec(spec)
@@ -31,13 +33,33 @@ class WorkspaceContracts(unittest.TestCase):
         compiler = self.root / "fake compiler"
         compiler.write_text("#!/bin/sh\nprintf 'phase-one\\n'\nsleep 0.4\nprintf 'main.c:2:1: error: fixture compiler failure\\n'\nexit 2\n")
         compiler.chmod(0o700)
-        (self.root / "embedide.json").write_text(json.dumps({"version": 1, "native": {"tools": {"make": str(compiler)}}}))
+        # Programs to run are only honoured from the user's own configuration.
+        config = tempfile.TemporaryDirectory(prefix="embedide-config-")
+        self.addCleanup(config.cleanup)
+        (Path(config.name) / "config.toml").write_text(
+            "[native.tools]\nmake = " + json.dumps(str(compiler), ensure_ascii=False) + "\n", encoding="utf-8")
+        environment = mock.patch.dict(os.environ, {"EMBEDIDE_CONFIG_DIR": config.name})
+        environment.start()
+        self.addCleanup(environment.stop)
 
     def terminal(self):
         terminal = driver.Terminal(self.root, line=False, workspace=True)
         self.addCleanup(terminal.close)
         terminal.until(b"EmbedIDE 0.")
         return terminal
+
+    def status(self, terminal, pattern):
+        """Wait for new output matching the status line `pattern`, colours removed."""
+        regex = re.compile(pattern)
+        deadline = time.monotonic() + 10
+        while not regex.search(re.sub(rb"\x1b\[[0-9;]*m", b"", bytes(terminal.output[terminal.offset:]))):
+            if terminal.process.poll() is not None or time.monotonic() >= deadline:
+                raise AssertionError(f"missing status {pattern!r}: {bytes(terminal.output[-2000:])!r}")
+            terminal.pump(0.05)
+        terminal.offset = len(terminal.output)
+
+    def editing(self, terminal, name, mode=rb"NORMAL"):
+        self.status(terminal, rb" " + mode + rb"  (?:[^ ]*/)?" + re.escape(name.encode()) + rb" ")
 
     def command(self, terminal, query):
         terminal.send(b"\x0b")
@@ -48,7 +70,7 @@ class WorkspaceContracts(unittest.TestCase):
         terminal.send(b"\x10")
         terminal.until(b"COMMANDS > file:")
         terminal.send(name.encode() + b"\r")
-        terminal.until(("Normal " + name).encode())
+        self.editing(terminal, name)
 
     def finish(self, terminal):
         terminal.send(b"\x11")
@@ -63,7 +85,8 @@ class WorkspaceContracts(unittest.TestCase):
         terminal.until(b"Saved")
         self.open_file(terminal, "other.c")
         terminal.send(b"\x1b[21~")  # F10 switches to previous document.
-        terminal.until(b">main.c")
+        # Legacy input may read "Esc Ctrl+S" as one chord, so the mode can still be Insert.
+        self.editing(terminal, "main.c", mode=rb"(?:NORMAL|INSERT)")
         self.finish(terminal)
         self.assertEqual((self.root / "main.c").read_text(), "猫one\ntwo\nthree")
 
@@ -81,7 +104,7 @@ class WorkspaceContracts(unittest.TestCase):
         self.command(terminal, "Show Problems")
         terminal.until(b"fixture compiler failure")
         terminal.send(b"\r")
-        terminal.until(b"2:1")
+        terminal.until(b"Ln 2, Col 1")
         self.finish(terminal)
         self.assertEqual((self.root / "main.c").read_text(), "LIVEone\ntwo\nthree")
 
@@ -89,14 +112,14 @@ class WorkspaceContracts(unittest.TestCase):
         terminal = self.terminal()
         self.open_file(terminal, "main.c")
         terminal.send(b"iUNSAVED\x1b")
-        terminal.until(b"Normal ")
+        self.status(terminal, rb" NORMAL ")
         for rows, columns in [(7, 25), (2, 2), (28, 110)]:
             fcntl.ioctl(terminal.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
             terminal.process.send_signal(signal.SIGWINCH)
             terminal.pump(0.3)
             self.assertIsNone(terminal.process.poll())
         self.command(terminal, "Keyboard Help")
-        terminal.until(b"HELP")
+        terminal.until(b"PANELS")
         terminal.send(b"\x11")
         terminal.until(b"Discard ALL")
         terminal.send(b"\x1b")
@@ -135,7 +158,7 @@ class WorkspaceContracts(unittest.TestCase):
         self.command(terminal, "Show Problems")
         terminal.until(b"mismatched types")
         terminal.send(b"\r")
-        terminal.until(b"Normal lib.rs")
+        self.editing(terminal, "lib.rs")
         self.finish(terminal)
 
     def test_flashing_without_target_reports_configuration_error(self):

@@ -12,6 +12,7 @@ serde_json.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
 embedide-toolchains.workspace = true
+embedide-project.workspace = true
 
 [lints]
 workspace = true

@@ -163,8 +163,10 @@ fn indentation_and_completion_settings_have_defaults_and_are_validated() {
         r#"{"completion":{"servers":{"python":{"command":"pylsp"},"go":{"command":"gopls"}}}}"#,
     );
     let extra_lsp = NativeConfig::load(&f.0).unwrap();
-    assert_eq!(extra_lsp.completion.servers["python"].command, "pylsp");
-    assert_eq!(extra_lsp.completion.servers["go"].command, "gopls");
+    assert!(
+        extra_lsp.completion.servers.is_empty(),
+        "project files cannot name programs to run"
+    );
     for bad in [
         r#"{"indent":{"width":0}}"#,
         r#"{"indent":{"style":"smart"}}"#,
@@ -460,6 +462,22 @@ for line in sys.stdin:
         thread::sleep(Duration::from_millis(10));
     }
     assert!(connected && failed);
+}
+
+#[test]
+fn debug_remote_cannot_be_a_shell_pipe() {
+    use embedide_core::{config::DebugConfig, debug::DebugSession};
+    let f = Fixture::new();
+    f.write("firmware.elf", "x");
+    for remote in ["|reboot", "  |reboot", "|"] {
+        let config = DebugConfig {
+            remote: remote.into(),
+            elf: "firmware.elf".into(),
+            ..DebugConfig::default()
+        };
+        let error = DebugSession::start(&f.0, &config).err().unwrap();
+        assert!(error.to_string().contains("invalid characters"), "{error}");
+    }
 }
 
 #[cfg(unix)]

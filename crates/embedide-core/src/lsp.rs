@@ -77,6 +77,8 @@ pub fn default_server(language: &str) -> Option<LspServerConfig> {
         "r" => (
             "R",
             vec![
+                // Do not run the project's `.Rprofile` / `.Renviron` on open.
+                "--vanilla".to_string(),
                 "--slave".to_string(),
                 "-e".to_string(),
                 "languageserver::run()".to_string(),

@@ -42,7 +42,7 @@
 ## Current Blockers & Known Limitations
 - Legacy `scripts/check-embed-pty.py` (`38` pre-`0.3.0` tests) reports `2` passed / `36` failed strictly due to legacy ASCII format expectations (`NORMAL | ...`, `> EXPLORER`, `ASSISTANT · NORMAL`, `> TERMINAL |`, `|`); needs a dedicated follow-up update to `0.3.0` pill/box-drawing markers.
 - GNU/Hurd is **unsupported** due to 3 upstream `Cargo.lock` blockers: `serialport 4.10.1`, `nix 0.26.4`, and `portable-pty 0.9.0` → `serial2 0.2.39`.
-- FreeBSD remote SSH host `kirpich@100.105.250.77:22` timed out (`exit 255`); Void/Alpine/Chimera/NetBSD/OpenBSD live hosts unavailable in this session.
+- FreeBSD remote SSH host `user@freebsd-host:22` timed out (`exit 255`); Void/Alpine/Chimera/NetBSD/OpenBSD live hosts unavailable in this session.
 - `qemu-system-arm`, `qemu-system-riscv32`, `openocd`, `arm-none-eabi-gcc`, `riscv64-elf-gcc`, `avr-gcc`, `gopls`, `pylsp`, `pyright`, `fortls`, and physical MCU boards are not installed/attached (`hardwareVerified: false`).
 - TUI PTY first-frame startup remains `2,014.93 ms`.
 - Git push and GitHub release publication are intentionally held pending user confirmation.

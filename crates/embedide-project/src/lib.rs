@@ -9,6 +9,82 @@ use std::{
     str::FromStr,
 };
 
+/// Variables that choose which code a process runs. Neither `embedide.json` nor `embedide.toml`
+/// may set them: both drop them and report it. (Loader and `PATH` variables are refused outright
+/// by the respective parsers.)
+pub fn selects_code(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "BASH_FUNC_",
+        "CARGO_",
+        "GIT_",
+        "LESS",
+        "LUA_",
+        "NODE_",
+        "NPM_CONFIG_",
+        "PERL5",
+        "PYTHON",
+        "RUBY",
+        "RUSTUP_",
+        "R_",
+        "XDG_",
+    ];
+    const NAMES: &[&str] = &[
+        "AR",
+        "AS",
+        "BASHOPTS",
+        "CC",
+        "CMAKE_TOOLCHAIN_FILE",
+        "CPP",
+        "CXX",
+        "EDITOR",
+        "F77",
+        "F90",
+        "FC",
+        "GCONV_PATH",
+        "GLOBIGNORE",
+        "GNUMAKEFLAGS",
+        "GOENV",
+        "GOFLAGS",
+        "GOROOT",
+        "HOME",
+        "HOSTALIASES",
+        "JAVA_TOOL_OPTIONS",
+        "LD",
+        "LOCPATH",
+        "MAKE",
+        "MAKEFILES",
+        "MAKEFLAGS",
+        "MANPAGER",
+        "MFLAGS",
+        "NLSPATH",
+        "NM",
+        "OBJCOPY",
+        "OBJDUMP",
+        "PAGER",
+        "PROMPT_COMMAND",
+        "PS1",
+        "PS4",
+        "RANLIB",
+        "RIPGREP_CONFIG_PATH",
+        "RUSTC",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTC_WRAPPER",
+        "RUSTDOC",
+        "RUSTDOCFLAGS",
+        "RUSTFLAGS",
+        "SHELLOPTS",
+        "SSH_ASKPASS",
+        "STRIP",
+        "SUDO_ASKPASS",
+        "TERMINFO",
+        "TERMINFO_DIRS",
+        "VISUAL",
+        "ZDOTDIR",
+        "_JAVA_OPTIONS",
+    ];
+    NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
 /// An actionable service error; frontends choose how to display it.
 #[derive(Debug)]
 pub struct Error(pub String);

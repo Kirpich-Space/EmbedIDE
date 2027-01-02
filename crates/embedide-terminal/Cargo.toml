@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = ["tui"]
-tui = ["dep:crossterm", "dep:unicode-segmentation", "dep:unicode-width", "dep:signal-hook", "dep:nix", "dep:embedide-core", "dep:serde_json", "dep:portable-pty", "dep:vt100", "dep:embedide-build", "dep:embedide-workspace", "dep:embedide-toolchains", "dep:embedide-ai"]
+tui = ["dep:crossterm", "dep:unicode-segmentation", "dep:unicode-width", "dep:signal-hook", "dep:nix", "dep:embedide-core", "dep:serde_json", "dep:portable-pty", "dep:vt100", "dep:embedide-build", "dep:embedide-workspace", "dep:embedide-toolchains", "dep:embedide-ai", "dep:tempfile"]
 
 [dependencies]
 embedide-editor.workspace = true
@@ -17,6 +17,7 @@ embedide-build = { workspace = true, optional = true }
 embedide-workspace = { workspace = true, optional = true }
 embedide-toolchains = { workspace = true, optional = true }
 embedide-ai = { workspace = true, optional = true }
+tempfile = { version = "3.20", optional = true }
 portable-pty = { version = "0.9", optional = true }
 vt100 = { version = "0.16", optional = true }
 crossterm = { version = "0.29", default-features = false, features = ["events", "bracketed-paste", "use-dev-tty"], optional = true }

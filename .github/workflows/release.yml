@@ -44,6 +44,9 @@ jobs:
             echo "tag ${GITHUB_REF_NAME} does not match the workspace version ${version}" >&2
             exit 1
           fi
+      # Nothing is packaged unless the workspace tests pass for the target being released.
+      - name: Test
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
       - name: Build
         env:
           RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/build

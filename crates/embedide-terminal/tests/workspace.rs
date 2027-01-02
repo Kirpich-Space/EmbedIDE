@@ -38,7 +38,8 @@ fn workspace_starts_without_project_or_tool_execution_and_opens_explorer_selecti
     f.write("a.c", "int main() {}");
     let mut app = Workspace::open(&f.0, 100, 28).unwrap();
     assert_eq!(app.focus(), Focus::Explorer);
-    assert!(frame_text(&app.frame().unwrap()).contains("EXPLORER"));
+    // The explorer lists the file, indented under its folder header.
+    assert!(frame_text(&app.frame().unwrap()).contains("   a.c"));
     key(&mut app, KeyCode::Enter);
     assert_eq!(app.focus(), Focus::Editor);
     assert_eq!(app.editor().state().buffer().contents(), "int main() {}");
@@ -92,7 +93,7 @@ fn palette_receives_text_before_editor_and_normal_typing_never_starts_a_build() 
     text(&mut app, "show problems");
     key(&mut app, KeyCode::Enter);
     assert_eq!(app.focus(), Focus::Panel);
-    assert!(frame_text(&app.frame().unwrap()).contains("PROBLEMS"));
+    assert!(frame_text(&app.frame().unwrap()).contains("Problems"));
     key(&mut app, KeyCode::Esc);
     assert_eq!(app.focus(), Focus::Editor);
 }
@@ -158,7 +159,11 @@ fn flash_confirmation_cancel_never_executes_the_configured_backend() {
     let mut app = Workspace::open(&f.0, 100, 28).unwrap();
     app.command("flash").unwrap();
     let preview = frame_text(&app.frame().unwrap());
-    assert!(preview.contains("must-not-execute"));
+    assert!(preview.contains("probe-rs"));
+    assert!(
+        !preview.contains("must-not-execute"),
+        "a project cannot choose the flashing program"
+    );
     assert!(preview.contains("--verify"));
     key(&mut app, KeyCode::Esc);
     assert_eq!(app.notification(), "Cancelled");
@@ -167,22 +172,15 @@ fn flash_confirmation_cancel_never_executes_the_configured_backend() {
 #[cfg(unix)]
 #[test]
 fn editing_remains_live_during_background_build_and_diagnostics_jump_to_source() {
-    use std::os::unix::fs::PermissionsExt;
     use std::{
         thread,
         time::{Duration, Instant},
     };
     let f = Fixture::new();
     let source = f.write("main.c", "one\ntwo\nthree");
-    f.write("Makefile", "unused:");
-    let compiler = f.write(
-        "fake compiler",
-        "#!/bin/sh\nprintf 'main.c:2:1: error: fixture diagnostic\\n'\nsleep 0.2\nexit 2\n",
-    );
-    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
     f.write(
-        "embedide.json",
-        &serde_json::json!({"version":1,"native":{"tools":{"make":compiler}}}).to_string(),
+        "Makefile",
+        "all:\n\t@printf 'main.c:2:1: error: fixture diagnostic\\n'; sleep 0.2; exit 2\n",
     );
     let mut app = Workspace::open(&f.0, 100, 28).unwrap();
     app.open_file(&source).unwrap();
@@ -237,7 +235,7 @@ fn panels_work_without_the_alt_key_for_terminals_that_cannot_send_it() {
     );
     // and the explorer: Space E hides it
     text(&mut app, " E");
-    assert!(!frame_text(&app.frame().unwrap()).contains("EXPLORER"));
+    assert!(!frame_text(&app.frame().unwrap()).contains("   a.c"));
     // the legacy-terminal encoding of Ctrl+] (0x1d) arrives as Ctrl+5
     text(&mut app, " 1");
     assert_eq!(app.focus(), Focus::Explorer);
@@ -288,7 +286,7 @@ fn v030_focus_skips_hidden_panels_tabs_stay_stable_and_qemu_confirms() {
     app.open_file(&f.0.join("src/b.c")).unwrap();
     // Non-rotating tabs keep a.c before b.c even when b.c is active.
     let frame = app.frame().unwrap();
-    let tab_row: String = frame.rows[1].runs.iter().map(|r| r.text.as_str()).collect();
+    let tab_row: String = frame.rows[0].runs.iter().map(|r| r.text.as_str()).collect();
     assert!(
         tab_row.find("a.c").unwrap() < tab_row.find("b.c").unwrap(),
         "tabs must not rotate: {tab_row}"
@@ -340,10 +338,6 @@ fn v030_fuzzy_palette_and_fallback_search_work_without_rg() {
     let f = Fixture::new();
     std::fs::create_dir_all(f.0.join("nested")).unwrap();
     f.write("nested/mod.rs", "pub fn sensor_read() -> u32 { 42 }\n");
-    f.write(
-        "embedide.json",
-        r#"{"version":1,"native":{"tools":{"rg":"embedide-missing-rg-bin"}}}"#,
-    );
     let mut app = Workspace::open(&f.0, 120, 32).unwrap();
     // Ctrl+P finds nested file even when explorer folder is collapsed.
     ctrl(&mut app, 'p');
@@ -358,4 +352,61 @@ fn v030_fuzzy_palette_and_fallback_search_work_without_rg() {
     text(&mut app, "qemu");
     assert!(frame_text(&app.frame().unwrap()).contains("QEMU"));
     key(&mut app, KeyCode::Esc);
+}
+
+#[test]
+fn explorer_hides_dotfiles_until_toggled_with_dot() {
+    let f = Fixture::new();
+    f.write(".hidden-file", "x");
+    std::fs::create_dir_all(f.0.join("dir")).unwrap();
+    f.write("dir/.nested-hidden", "x");
+    f.write("dir/seen.c", "int x;");
+    let mut app = Workspace::open(&f.0, 120, 32).unwrap();
+    let screen = |app: &mut Workspace| frame_text(&app.frame().unwrap());
+    // Hidden from the first frame on, including inside an expanded folder.
+    assert!(!screen(&mut app).contains(".hidden-file"));
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app).contains("seen.c"));
+    assert!(!screen(&mut app).contains(".nested-hidden"));
+    key(&mut app, KeyCode::Char('.'));
+    assert!(screen(&mut app).contains(".hidden-file"));
+    assert!(screen(&mut app).contains(".nested-hidden"));
+    key(&mut app, KeyCode::Char('.'));
+    assert!(!screen(&mut app).contains(".hidden-file"));
+}
+
+#[test]
+fn drawer_starts_as_one_row_and_f4_and_escape_open_and_collapse_it() {
+    let f = Fixture::new();
+    f.write("main.c", "int x;");
+    let mut app = Workspace::open(&f.0, 120, 32).unwrap();
+    let screen = |app: &mut Workspace| frame_text(&app.frame().unwrap());
+    assert!(screen(&mut app).contains("F4 open"));
+    key(&mut app, KeyCode::F(4));
+    assert_eq!(app.focus(), Focus::Panel);
+    assert!(!screen(&mut app).contains("F4 open"));
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.focus(), Focus::Editor);
+    assert!(screen(&mut app).contains("F4 open"));
+}
+
+#[test]
+fn one_status_line_carries_mode_file_and_position_without_duplicate_bars() {
+    let f = Fixture::new();
+    let path = f.write("main.c", "int x;");
+    let mut app = Workspace::open(&f.0, 120, 32).unwrap();
+    app.open_file(&path).unwrap();
+    let screen = frame_text(&app.frame().unwrap());
+    assert_eq!(screen.matches(" NORMAL ").count(), 1, "{screen}");
+    assert_eq!(screen.matches("Ln 1, Col 1").count(), 1, "{screen}");
+    assert!(!screen.contains("Normal main.c"), "{screen}");
+    assert!(!screen.contains("| Ready"), "{screen}");
+    // The command line keeps the compact mode badge.
+    text(&mut app, ":w");
+    let frame = app.frame().unwrap();
+    let last = frame_text(&frame);
+    assert!(
+        last.lines().last().unwrap().starts_with(" CMD  :w"),
+        "{last}"
+    );
 }

@@ -289,6 +289,7 @@ fn missing_servers_name_the_setting_and_configuration_selects_servers() {
     let r_lsp = lsp::server_for("r", &config).unwrap();
     assert_eq!(r_lsp.command, "R");
     assert!(r_lsp.args.iter().any(|a| a.contains("languageserver::run")));
+    assert_eq!(r_lsp.args[0], "--vanilla", "project .Rprofile must not run");
     assert!(lsp::server_for("asm", &config).is_none());
     let ra = lsp::server_for("rust", &config).unwrap();
     assert_eq!(

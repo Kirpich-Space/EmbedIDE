@@ -6,31 +6,41 @@ directory when the file is inside it). A missing file in an existing directory b
 is written only on `:w`. Subcommand names win over same-named files: use `embed ./build`. It needs an interactive terminal (`TERM` other than `dumb`); no GUI, Electron or Node.js.
 
 ```
-EmbedIDE 0.3.0 | Ready | project | target | profile                ← build status, project, target, profile
->main.c  uart.c*                                                ← open documents (* = unsaved)
-EXPLORER │ editor (Vim modes)                    │ AI · provider/model · state
-> src    │  1 int main(void) {                   │ you: …
-  build  │  2     return 0;                      │ ai: …
-         │                                        │ > input line
-TERMINAL | /bin/zsh | …        (or BUILD OUTPUT / PROBLEMS / TASKS / SERIAL / DEBUG / TOOLS / SETTINGS / HELP)
-$ make flash-dry-run
-NORMAL | src/main.c | c | arm-none-eabi-gcc | Ln 2, Col 5 | hint | message
+ ~/project          │ main.c ● ×   uart.c            EmbedIDE 0.3.0 │ AI · provider · state
+ ▾ src              │   1  int main(void) {                         │ ▍You
+     main.c         │   2      return 0;                            │   …
+   Makefile         │   3  }                                        │ ─────────────
+                    │                                               │ › input line
+   Problems  Build  Tasks  Serial  Debug  Term  Tools  Settings  Help      F4 open
+ NORMAL  src/main.c ●  c · LF · 4sp   message          host · debug  ● clangd  Ln 2, Col 5  UTF-8
 ```
 
-The status bar shows the editor mode (or the focused panel), file, language, the compiler selected
-for that language by the project configuration, and the cursor position. Errors are shown first.
+There is one status line. On the left: the mode badge (`NORMAL`, `INSERT`, `VISUAL`, `CMD`, `BIN`),
+the focused panel when it is not the editor, the file (`●` = unsaved), language, line ending and
+indentation, then messages. On the right: the build state (when not idle), target and profile, the
+language server (`● clangd`, or `local`), error and warning counts, position and encoding. Optional
+parts disappear first on a narrow terminal; an error message outranks the file name. The message that
+just changed is shown first until the cursor moves, then the diagnostic under the cursor. A `:` or `/`
+command line replaces the status line and keeps the `CMD` badge.
+
+The bottom drawer starts **collapsed** to one row of tabs, so the editor gets the height. It opens when a
+build or task starts, when a panel is requested (F3, F4, Alt+3, a panel command, a click on its tab) and
+collapses again with Esc in the panel (it stays open while a build, serial or debug session is running)
+or `:toggle_panel`.
 
 ## Layout adapts to the terminal
 
 | Width / height | Behaviour |
 |---|---|
-| ≥ 100 columns | explorer, editor and AI panel side by side |
-| 80–99 columns | AI panel opens over the editor while focused |
-| < 80 columns | explorer opens over the editor while focused |
+| ≥ 140 columns | explorer about a fifth (28–40 columns), AI panel about a quarter (36–64), the editor the rest |
+| 101–139 columns | explorer 22–28, AI panel 30–38 columns, editor |
+| 81–100 columns | AI panel opens over the editor while focused |
+| ≤ 80 columns | explorer opens over the editor while focused |
 | < 16 rows or < 60 columns | the focused bottom panel takes the whole work area |
 | < 6 rows or < 12 columns | editor only |
 
-Hide or show panels: F2 (explorer), `:assistant` (AI), `:toggle_panel` (bottom panel).
+Hide or show panels: F2 (explorer), `:assistant` (AI), `:toggle_panel` (bottom drawer). The focused
+panel is marked by `▸` and the accent colour on its title and border; nothing else is filled.
 
 ## Keys
 
@@ -118,7 +128,8 @@ IDE commands in Command mode: `:build`, `:clean`, `:cancel`, `:e <file>` (also `
 `:edit_project_config`, `:edit_user_config`, `:reload`, `:profile`, `:target`, `:theme`, and every
 other palette command id. Unknown commands report an error and change nothing.
 
-**Explorer:** `j`/`k` or arrows, Enter/Right open or expand, Left collapse, `n` new file, Delete
+**Explorer:** the title is the project path (shortened with `…`). Dot files are hidden; `.` shows them
+(dimmed) and hides them again (`[ui] show_hidden = true` shows them at start). `j`/`k` or arrows, Enter/Right open or expand, Left collapse, `n` new file, Delete
 delete (files and empty directories, always confirmed with `y`; open documents must be closed first),
 `r` refresh (expanded directories and the selection are kept), `/` find, Esc editor. Ctrl+K also has
 **Create Directory** and **Rename**. Files changed or deleted on disk are never overwritten by a save:
@@ -143,23 +154,46 @@ Alt+1/2/3 therefore never reach programs in the integrated terminal.
 
 ## Theme
 
-`native.theme = "dark"` (default, **Carbon**), `"light"` (**Bone**) or `"mono"` in `embedide.json`; `:theme`
-cycles them. All colours live in `crates/embedide-terminal/src/tui/theme.rs` and come from the brand
-palette `Desige/embedide-palette.json`:
+The default theme is **obsidian-amber** (`dark` is the same theme): a warm near-black surface, quiet grey
+borders, and sand-amber only for focus, the active tab and the mode badge. It uses no green or teal.
+`light` (**Bone**) and `mono` (inverse video only) remain. `:theme` cycles them for the session.
 
-| Role | Carbon (dark) | Bone (light) | Used for |
-|------|---------------|--------------|----------|
-| bars | `#F4F1EC` on `#1C1C20` | `#0B0B0C` on `#EAE5DC` | title/status bars, selections, popups |
-| accent | `#E0703F` | `#A3401A` | AI prompt `›`, your messages, changed files, edited bytes |
-| error / warning / success | `#F2645F` / `#E5AE45` / `#5DB57A` | `#B8302C` / `#7E5500` / `#276B3E` | diagnostics, build result, diff `-`/`+`, agent steps |
-| AI | `#86B9CC` | `#2C6A80` | AI answers, agent actions, inline suggestions (italic) |
-| muted | `#A8A6A2` | `#5C5A55` | hints, notes, command output |
+Personal settings live in your `config.toml` (`~/.config/embedide/config.toml`) and apply to every
+project:
 
-Syntax: keywords `#E0703F`, types `#E3B98F`, strings `#A6C48E`, numbers `#E8C27A`, comments
-`#8A8A91`, preprocessor/registers `#86B9CC`, jumps `#F3DCCB`; code itself stays ink. `dark` keeps
-your terminal's background (set it to `#0B0B0C` for the exact look); `light` paints Bone. With
-`COLORTERM=truecolor` the exact colours are used, otherwise the nearest xterm-256 colours; terminals
-without 256 colours (Linux console, plain `xterm`) and `mono` use inverse video for bars.
+```toml
+[ui]
+theme = "obsidian-amber"   # or "dark", "light", "mono"; overrides the project's native.theme
+transparent = false        # true keeps your terminal's background (and wallpaper) behind the panels
+glyphs = "auto"            # "unicode" or "ascii"
+show_hidden = false        # show dot files in the explorer at start
+
+[ui.colors]                # any token, as "#rrggbb"
+accent = "#d8a657"
+comment = "#7a746a"
+```
+
+Colour names: `background`, `panel`, `raised`, `border`, `text`, `muted`, `badge`, `badge_text`,
+`selection`, `active_line`, `accent`, `ready`, `warn`, `error`, `ai`, `line_number`,
+`line_number_active`, `folder`, `dotfile`, `diff_add`, `diff_add_bg`, `diff_del`, `diff_del_bg`,
+`keyword`, `type`, `function`, `string`, `number`, `comment`, `constant`, `operator`, `preprocessor`,
+`variable`, `branch`. Unknown names are reported in `:settings`. An older `embed` rejects a
+`config.toml` that contains `[ui]`.
+
+| Role | obsidian-amber |
+|---|---|
+| background / panel / active line | `#0c0b0a` / `#12110f` / `#181614` |
+| borders / focus | `#2b2926` / `#d8a657` (mode badge `#c99f62`) |
+| text / folders / dot files / comments | `#b8b2a8` / `#c9b89b` / `#524d46` / `#6b655c` |
+| keywords / types / strings | `#d8a657` / `#e6cfa8` / `#d6956c` |
+| `#include`, macros / numbers, constants | `#8da4bc` / `#b59cc4` |
+| ready / busy / error | `#c9c2b8` / `#e0a458` / `#d96b63` |
+| `/review` diff added / removed | `#8da4bc` on `#161b21` / `#d96b63` on `#221514` |
+
+With `COLORTERM=truecolor` (or `24bit`) the exact colours are used; otherwise the nearest xterm-256
+colours, and on 16-colour terminals a basic palette without green or cyan. Box drawing and markers fall
+back to ASCII (`|`, `-`, `>`, `v`, `*`, `~`) with `glyphs = "ascii"`, `EMBEDIDE_ASCII=1`, `TERM=linux`/`vt*`
+or a non-UTF-8 locale. No Nerd Font is needed.
 
 ## Indentation
 
@@ -218,9 +252,9 @@ current Insert undo step.
 
 **clangd names.** If `clangd` is not on PATH, EmbedIDE also looks for the names packages give it: `clangd21` or
 `clangd-21` on PATH, `/usr/local/llvm21/bin/clangd` (FreeBSD), `/usr/lib/llvm-21/bin/clangd` (Debian). The newest
-version found is used; set `completion.servers.c.command` to choose another.
+version found is used; set `native.completion.servers.c.command` in `config.toml` to choose another.
 
-| **Sources.** For Rust, C, C++, Zig, Python, Go, Fortran and R files EmbedIDE starts the matching language server when a file opens (one process per server for the workspace): |
+**Sources.** For Rust, C, C++, Zig, Python, Go, Fortran and R files EmbedIDE starts the matching language server when a file opens (one process per server for the workspace):
 
 | Language | Server | Install (examples) |
 |---|---|---|
@@ -244,23 +278,27 @@ and documents are sent to the server only when completion asks for them. clangd 
 procedural macros disabled** so that completion does not execute project code; zls may evaluate the
 project's `build.zig` to discover modules.
 
-Configuration (`embedide.json` → `native.completion`, defaults shown):
+Server commands come from your own `config.toml` (a project cannot choose programs to run):
 
-```json
-{"native": {"completion": {
-  "auto": true, "min_chars": 2, "lsp": true,
-  "servers": {
-    "rust": {"command": "rust-analyzer",
-             "initialization_options": {"cargo": {"buildScripts": {"enable": true}},
-                                        "procMacro": {"enable": true}}},
-    "c":    {"command": "/opt/llvm/bin/clangd", "args": ["--query-driver=/opt/arm/bin/*"]},
-    "zig":  {"command": ""}
-  }
-}}}
+```toml
+[native.completion.servers.rust]
+command = "rust-analyzer"
+initialization_options = { cargo = { buildScripts = { enable = true } }, procMacro = { enable = true } }
+
+[native.completion.servers.c]
+command = "/opt/llvm/bin/clangd"
+args = ["--query-driver=/opt/arm/bin/*"]
+
+[native.completion.servers.zig]
+command = ""
 ```
 
-`servers` overrides the built-in command for `rust`, `c`, `cpp` or `zig` (the example re-enables build
-scripts for rust-analyzer, uses another clangd, and turns zls off with an empty command).
+These override the built-in command per language (the example re-enables build scripts for
+rust-analyzer, uses another clangd, and turns zls off with an empty command). `embedide.json` →
+`native.completion` sets `auto`, `min_chars`, `lsp` and may only disable a server. The R server is
+started with `--vanilla`, so no `.Rprofile` or `.Renviron` is read; `languageserver` must be in a
+default library.
+
 `lsp: false` uses local words only; `auto: false` shows the popup only on Ctrl+Space, which can be
 rebound like any command (`"keys": {"suggest": "f12"}`). The existing `:complete` command is the
 separate, optional AI suggestion (ghost text).
@@ -297,7 +335,7 @@ Override detection in `embedide.json` → `native.asm.syntax` (`auto`, `nasm`, `
   then the dialect's instructions (branches marked), directives and registers. These are fixed lists;
   the assembler is the authority on what is valid.
 * **Indentation:** after a label at column 0, Enter indents the next instruction.
-* **Errors:** NASM (`file:line: error:`) and GNU as (`file:line: Error:`) messages appear in PROBLEMS;
+* **Errors:** NASM (`file:line: error:`) and GNU as (`file:line: Error:`) messages appear in Problems;
   Enter jumps to the line.
 * **Building:** use a Makefile (see `examples/asm`, with NASM, AT&T and Intel GNU as programs and
   AArch64/RISC-V sources) or `embedide.toml` with `[toolchain] asm = "nasm"` or a GNU as driver.
@@ -347,7 +385,8 @@ Each line shows address, instruction bytes and the instruction; symbols (`<main>
 headers. `g` goes to an address (hex), `/` searches instructions or `<symbol>`, `n` repeats, `m` jumps to
 `main`, `[` / `]` previous / next section, `s` toggles Intel / AT&T syntax on x86, Enter shows the bytes in
 HEX. Stripped binaries have no symbols; no source mapping is invented. Settings: `native.binary`
-(`bytes_per_row`, `allow_edit`, `disasm_syntax` = `att`/`intel`, `objdump`, `llvm_objdump`).
+(`bytes_per_row`, `allow_edit`, `disasm_syntax` = `att`/`intel`); `objdump` and `llvm_objdump` are
+set in `config.toml` → `[native.binary]`.
 
 ## Build and diagnostics
 
@@ -356,10 +395,10 @@ F5 builds the project with the same engine as `embed build`:
 - with `embedide.toml`: the compilers selected in `[toolchain]` / `[profiles.<name>.toolchain]`
   (or your user defaults), incremental native builds, or the project's own Make/CMake/Cargo/Zig;
 - without it: the legacy adapters (Make, CMake, Cargo, Zig detected from the project files,
-  `embedide.json` profiles and tools).
+  `embedide.json` profiles, tools from `config.toml`).
 
-Output streams into BUILD OUTPUT while you keep editing (builds use files on disk, so modified
-buffers must be saved first). Diagnostics appear in PROBLEMS; Enter opens the file at the
+Output streams into the Build panel while you keep editing (builds use files on disk, so modified
+buffers must be saved first). Diagnostics appear in Problems; Enter opens the file at the
 reported line and column. F8 cancels the whole process group. Debugging, flashing and the serial
 monitor run only from explicit commands (`debug`, `flash` with confirmation, `serial`).
 
@@ -411,7 +450,7 @@ the editor are Vim commands** (`/` searches the file), so type AI commands in th
 
 Nothing is sent until you press Enter. The conversation is laid out as messages: a coloured header per
 speaker (`▍You`, `▍Codex CLI`), indented text wrapped at word boundaries, code blocks framed and in a
-code colour (`╭─ c` … `╰─`), headings highlighted, diffs in green/red, and quiet grey notes (bytes sent,
+code colour (`╭─ c` … `╰─`), headings highlighted, diffs with tinted added (steel blue) and removed (coral) lines, and quiet grey notes (bytes sent,
 attachments, answer time and tokens). While a request runs, the panel title and the answer show an
 animated spinner with the elapsed time (`⠙ thinking 3s`); streamed text ends in a blinking caret.
 The empty input line shows what to type next.

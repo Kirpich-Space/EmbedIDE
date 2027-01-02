@@ -145,6 +145,49 @@ class Ide(driver.Terminal):
                 rows = {}
         return "\n".join(rows.get(i, "") for i in range(1, max(rows or [1]) + 1))
 
+    # The interface says where it is on screen in one status row:
+    # " NORMAL  TERMINAL  src/main.c ●  c · LF · 4sp … Ln 3, Col 5  UTF-8".
+    def status(self):
+        return self.screen().splitlines()[-1]
+
+    def expect(self, what, done, timeout=15):
+        """Wait until the screen satisfies `done()`."""
+        deadline = time.monotonic() + timeout
+        while not done():
+            if self.process.poll() is not None or time.monotonic() >= deadline:
+                raise AssertionError(f"missing {what}; screen:\n{self.screen()}")
+            self.pump(0.05)
+
+    def shows(self, text, timeout=15):
+        self.expect(repr(text), lambda: text in self.screen(), timeout)
+
+    def workspace(self, name, timeout=15):
+        """Wait for the explorer header (top left) to name the workspace."""
+        self.expect(f"workspace {name}",
+                    lambda: name in self.screen().splitlines()[0].split("│")[0], timeout)
+
+    def focused(self, panel=None, timeout=15):
+        """Wait for the keyboard focus: EXPLORER, ASSISTANT, TERMINAL, or the editor (None)."""
+        def done():
+            if panel == "ASSISTANT" and "▸ AI ·" in self.screen():
+                return True  # the narrow layout names the focus in the panel header only
+            found = re.match(r" [A-Z]+  (?:(EXPLORER|ASSISTANT|TERMINAL|PANEL)  )?", self.status())
+            return bool(found) and found.group(1) == panel
+        self.expect(f"focus on {panel or 'the editor'}", done, timeout)
+
+    def editing(self, name, mode="Normal", modified=None, timeout=15):
+        """Wait for the editor to be focused on `name` in `mode`."""
+        flag = {None: r"(?: ●)?", True: r" ●", False: r"(?! ●)"}[modified]
+        status = re.compile(rf" {mode.upper()}  (?:\S*/)?{re.escape(name)}{flag} ")
+        self.expect(f"{mode} {name} (modified={modified})",
+                    lambda: status.match(self.status()), timeout)
+        self.focused(None, timeout)
+
+    def cursor(self, row, column, timeout=15):
+        position = re.compile(rf"Ln {row}, Col {column}(?!\d)")
+        self.expect(f"cursor at {row}:{column}",
+                    lambda: position.search(self.screen()) is not None, timeout)
+
     def keys(self, *chunks, pause=0.03):
         """Send keys one chunk at a time, as typed (escape sequences stay whole)."""
         for chunk in chunks:
@@ -213,7 +256,8 @@ class EmbedContracts(unittest.TestCase):
                                  "MOONSHOT_API_KEY", "XAI_API_KEY", "EMBEDIDE_AI_OFFLINE", "CARGO_TARGET_DIR")}
         # Tool messages (make, gcc) in English whatever the user's locale; UTF-8 stays.
         self.env.pop("LC_ALL", None)
-        self.env.update({"LC_MESSAGES": "C", "LANGUAGE": "C"})
+        # A UTF-8 locale keeps the Unicode chrome on any CI host.
+        self.env.update({"LANG": "C.UTF-8", "LC_MESSAGES": "C", "LANGUAGE": "C"})
         self.env.update({"TERM": "xterm-256color", "SHELL": "/bin/sh", "EMBEDIDE_CONFIG_DIR": str(self.config),
                          "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"})
 
@@ -253,7 +297,7 @@ class EmbedContracts(unittest.TestCase):
         ide.keys(ide.esc)  # the IDE starts in the explorer; Esc focuses the editor
         ide.type(f":e {name}")
         ide.keys(b"\r")
-        ide.until(b"NORMAL | " + name.encode())
+        ide.editing(Path(name).name)
 
     def quit(self, ide):
         ide.keys(ide.ctrl("q"))
@@ -266,13 +310,13 @@ class EmbedContracts(unittest.TestCase):
     def test_no_arguments_open_the_ide_and_vim_editing_saves_a_real_file(self):
         ide = self.ide()
         self.open_file(ide, "notes.txt")
-        ide.until(b"Ln 1, Col 1")
+        ide.cursor(1, 1)
         ide.keys(b"j", b"l")
-        ide.until(b"Ln 2, Col 2")
+        ide.cursor(2, 2)
         ide.keys(b"i")
-        ide.until(b"INSERT | notes.txt")
+        ide.editing("notes.txt", mode="Insert")
         ide.keys("猫".encode(), ide.esc)
-        ide.until(b"NORMAL | notes.txt [+]")
+        ide.editing("notes.txt", modified=True)
         ide.keys(b":", b"w", b"\r")
         ide.until(b"Saved")
         self.assertEqual((self.root / "notes.txt").read_text(), "one\nt猫wo\nthree\n")
@@ -282,18 +326,17 @@ class EmbedContracts(unittest.TestCase):
     def test_ctrl_alt_keys_switch_explorer_assistant_and_terminal(self):
         ide = self.ide()
         ide.panel("2")
-        ide.until(b"ASSISTANT \xc2\xb7 NORMAL")
+        ide.focused("ASSISTANT")
         ide.panel("2")  # again: back to the editor
-        ide.until(b"mNORMAL | [untitled]")
+        ide.editing("[untitled]")
         ide.panel("1")
-        ide.until(b"> EXPLORER")
-        ide.until(b"EXPLORER \xc2\xb7 NORMAL")
+        ide.focused("EXPLORER")
         # Explorer: src/ is first; expand it and open main.c with j/Enter.
         ide.keys(b"\r", b"j", b"\r")
-        ide.until(b"NORMAL | src/main.c")
-        ide.until(b"| c | no embedide.toml")
+        ide.editing("main.c")
+        ide.expect("the C file", lambda: "main.c" in ide.status())
         ide.panel("3")
-        ide.until(b"> TERMINAL")
+        ide.focused("TERMINAL")
         ide.keys(b"echo marker-$((6*7)) && printf shell > made-by-shell.txt\r")
         ide.until(b"marker-42")
         self.assertEqual((self.root / "made-by-shell.txt").read_text(), "shell")
@@ -306,7 +349,7 @@ class EmbedContracts(unittest.TestCase):
         ide.keys(b"echo after-$((2*2))cat\r")
         ide.until(b"after-4cat")
         ide.panel("3")
-        ide.until(b"NORMAL | src/main.c")
+        ide.editing("main.c")
         self.quit(ide)
 
     def test_build_with_configured_gcc_jumps_to_diagnostic(self):
@@ -316,14 +359,14 @@ class EmbedContracts(unittest.TestCase):
         (self.root / "src" / "main.c").write_text("int main(void) {\n    int x = 1\n    return x;\n}\n")
         ide = self.ide()
         self.open_file(ide, "src/main.c")
-        ide.until(b"| c | gcc |")
+        ide.shows("c · LF")
         ide.keys(F5)
         ide.until(b"[c] gcc")
         ide.until(b"Failed / cancelled", timeout=60)
         ide.keys(F3)
-        ide.until(b"PROBLEMS")
+        ide.focused("PANEL")
         ide.keys(b"\r")
-        ide.until(b"Ln 3, Col 5")  # gcc: expected ';' before 'return'
+        ide.cursor(3, 5, timeout=30)  # gcc: expected ';' before 'return'
         self.quit(ide)
 
     def test_successful_build_and_safe_cancellation(self):
@@ -390,20 +433,20 @@ class EmbedContracts(unittest.TestCase):
         ide.keys(b"\r")
         ide.until(b"AI edit applied")
         ide.panel("2")
-        ide.until(b"NORMAL | src/main.c [+]")
+        ide.editing("main.c", modified=True)
         ide.keys(b":", b"w", b"\r")
         ide.until(b"Saved")
         self.assertEqual((self.root / "src" / "main.c").read_text(),
                          "// reviewed\nint main(void) {\n    return 0;\n}\n")
         # Inline completion: explicit request, ghost text, Tab accepts.
         ide.keys(b"G", b"o")
-        ide.until(b"INSERT | src/main.c")
+        ide.editing("main.c", mode="Insert")
         ide.keys(ide.esc)
         for ch in ":complete":
             ide.keys(ch.encode())
         ide.keys(b"\r")
         ide.until(b"return 42;")  # ghost text at the cursor, not yet in the buffer
-        ide.until(b"Tab accepts, Esc rejects")
+        ide.shows("suggestion rea")
         self.assertNotIn("return 42;", (self.root / "src" / "main.c").read_text())
         ide.keys(b"\t")
         ide.until(b"Suggestion inserted")
@@ -419,7 +462,7 @@ class EmbedContracts(unittest.TestCase):
         for ch in ":complete":
             ide.keys(ch.encode())
         ide.keys(b"\r")
-        ide.until(b"Tab accepts, Esc rejects")
+        ide.shows("suggestion rea")
         ide.keys(ide.esc)
         ide.until(b"Suggestion rejected")
         ide.keys(b":", b"w", b"\r")
@@ -442,22 +485,22 @@ class EmbedContracts(unittest.TestCase):
         ide = self.ide()
         self.open_file(ide, "src/sum.c")
         ide.keys(b"3", b"G", b"A")
-        ide.until(b"INSERT | src/sum.c")
+        ide.editing("sum.c", mode="Insert")
         time.sleep(0.5)
         self.assertEqual(MockProvider.requests, [], "manual mode sends nothing while editing")
         ide.keys(b"\x1b[92;3u")  # Alt+\\ (kitty)
-        self.until_panel_text(ide, "3     int total = a + b;")
+        self.until_panel_text(ide, "3│     int total = a + b;")
         self.until_panel_text(ide, "      return total;")  # a virtual row; `}` moved down
         lines = ide.screen().splitlines()
         row = next(i for i, l in enumerate(lines) if "      return total;" in l)
-        self.assertIn("| 4 }", lines[row + 1], "the closing brace moved below the virtual row")
-        ide.until(b"Tab accepts")
+        self.assertIn("4│ }", lines[row + 1], "the closing brace moved below the virtual row")
+        ide.shows("suggestion rea")
         self.assertEqual((self.root / "src" / "sum.c").read_text(), source, "nothing written before Tab")
         prompt = MockProvider.requests[-1]["body"]["messages"][-1]["content"]
         self.assertIn("<|cursor|>", prompt)
         # Typing the start of the suggestion keeps the rest without a new request.
         ide.keys(b"i", b"n", b"t")
-        self.until_panel_text(ide, "3     int total = a + b;")
+        self.until_panel_text(ide, "3│     int total = a + b;")
         self.assertEqual(len(MockProvider.requests), 1)
         ide.keys(b"\t")
         ide.until(b"Suggestion inserted")
@@ -494,10 +537,10 @@ class EmbedContracts(unittest.TestCase):
         ide = self.ide()
         self.open_file(ide, "src/main.c")
         ide.keys(b"2", b"G", b"A")
-        ide.until(b"INSERT | src/main.c")
+        ide.editing("main.c", mode="Insert")
         for ch in b" // x":
             ide.keys(bytes([ch]), pause=0.02)
-        ide.until(b"Tab accepts")
+        ide.shows("suggestion rea")
         self.assertEqual(len(MockProvider.requests), 1, "five keystrokes, one debounced request")
         # Mid-line (text after the cursor): no request.
         ide.keys(ide.esc, b"0", b"i", b"x")
@@ -512,18 +555,18 @@ class EmbedContracts(unittest.TestCase):
         ide = self.ide()
         self.assertIn(b"\x1b[?1000h", ide.output, "the IDE owns the mouse, so a drag cannot select across panels")
         ide.keys(ide.esc)
-        ide.until(b"mNORMAL | [untitled]")
-        # SGR mouse, 1-based: row 4 is the first explorer entry (src/), row 5
+        ide.editing("[untitled]")
+        # SGR mouse, 1-based: row 2 is the first explorer entry (src/), row 3
         # clicked.c. A click selects; a second click opens.
-        ide.keys(b"\x1b[<0;3;5M", b"\x1b[<0;3;5m")
-        ide.until(b"> EXPLORER")
-        ide.keys(b"\x1b[<0;3;5M", b"\x1b[<0;3;5m")
-        ide.until(b"NORMAL | clicked.c")
+        ide.keys(b"\x1b[<0;3;3M", b"\x1b[<0;3;3m")
+        ide.focused("EXPLORER")
+        ide.keys(b"\x1b[<0;3;3M", b"\x1b[<0;3;3m")
+        ide.editing("clicked.c")
         # Wheel over the editor and a click in it keep working with the keyboard.
-        ide.keys(b"\x1b[<65;40;6M", b"\x1b[<0;40;3M")
+        ide.keys(b"\x1b[<65;60;6M", b"\x1b[<0;60;2M")
         ide.type("ix")
         ide.keys(ide.esc)
-        ide.until(b"clicked.c [+]")
+        ide.editing("clicked.c", modified=True)
         ide.type(":w\r")
         ide.until(b"Saved")
         ide.type(":mouse\r")
@@ -554,9 +597,9 @@ class EmbedContracts(unittest.TestCase):
         # A drag inside the AI column selects (and copies, via OSC 52) only that column's text.
         screen = ide.screen().splitlines()
         # Any visible note line of the help text (it may scroll): "  · " lead + text.
-        row = next(i for i, l in enumerate(screen)
-                   if l.split("|")[-1].lstrip().startswith("· ") and len(l.split("|")[-1].strip()) > 12)
-        col = screen[row].rindex("|") + 2
+        row = next(i for i, l in self.ai_rows(ide)
+                   if l.lstrip().startswith("· ") and len(l.strip()) > 12)
+        col = screen[row].rindex("│") + 2
         ide.keys(f"\x1b[<0;{col};{row + 1}M".encode(), f"\x1b[<32;{col + 9};{row + 1}M".encode(),
                  f"\x1b[<0;{col + 9};{row + 1}m".encode())
         ide.until(b"\x1b]52;c;")
@@ -578,13 +621,23 @@ class EmbedContracts(unittest.TestCase):
             ide.keys(ch.encode())
         ide.keys(b"\r")
 
+    def ai_rows(self, ide):
+        """(screen row, text) of the AI column."""
+        rows = []
+        for number, line in enumerate(ide.screen().splitlines()):
+            if number and "Problems" in line:
+                break
+            if number and "│" in line:
+                rows.append((number, line.split("│")[-1]))
+        return rows
+
     def until_panel(self, ide, text, timeout=20):
         """Wait for `text` in the AI column, ignoring where the panel wraps it."""
         deadline = time.monotonic() + timeout
         flat = " ".join(text.split())
         while True:
             # Panel lines joined with single spaces: wrapping and indentation do not matter.
-            column = " ".join(" ".join(line.split("|")[-1].split()) for line in ide.screen().splitlines() if "|" in line)
+            column = " ".join(" ".join(line.split()) for _, line in self.ai_rows(ide))
             if flat in column:
                 return
             if ide.process.poll() is not None or time.monotonic() >= deadline:
@@ -696,7 +749,7 @@ class EmbedContracts(unittest.TestCase):
         self.assertIn("return a + b", (self.root / "add.c").read_text())
         # The open, unmodified buffer shows the agent's version.
         ide.until(b"Reloaded 1 agent-changed file(s)")
-        self.until_panel_text(ide, "1 int add(int a, int b) { return a + b; }")
+        self.until_panel_text(ide, "1│ int add(int a, int b) { return a + b; }")
         args = json.loads((claude_log / "runs").read_text().splitlines()[0])
         self.assertIn("--permission-prompt-tool", args)
         self.say(ide, "/review")
@@ -811,13 +864,14 @@ class EmbedContracts(unittest.TestCase):
     def test_narrow_terminal_keeps_panels_reachable(self):
         ide = self.ide(size=(24, 80))
         ide.panel("2")  # AI panel overlays the editor below 100 columns
-        ide.until(b"> AI \xc2\xb7 no provider")
+        ide.focused("ASSISTANT")
+        ide.shows("AI · no provider")
         ide.panel("3")
-        ide.until(b"> TERMINAL")
+        ide.focused("TERMINAL")
         ide.keys(b"echo narrow-$((2+3))\r")
         ide.until(b"narrow-5")
         ide.panel("1")
-        ide.until(b"> EXPLORER")
+        ide.focused("EXPLORER")
         self.quit(ide)
 
     def test_command_mode_runs_ide_commands(self):
@@ -831,7 +885,7 @@ class EmbedContracts(unittest.TestCase):
         for ch in ":e notes.txt":
             ide.keys(ch.encode())
         ide.keys(b"\r")
-        ide.until(b"NORMAL | notes.txt")
+        ide.editing("notes.txt")
         for ch in ":nonsense":
             ide.keys(ch.encode())
         ide.keys(b"\r")
@@ -857,7 +911,8 @@ class EmbedContracts(unittest.TestCase):
         ide.keys(ide.esc)
         # 2-3. open the terminal panel and wait for the interactive prompt
         ide.panel("3")
-        ide.until(b"> TERMINAL | " + path.encode())
+        ide.focused("TERMINAL")
+        ide.shows(f"· {path} ·")
         # 4-5. a unique command whose output differs from its echo
         ide.type("printf 'EMBED_%s_OK\\n' TERMINAL\r")
         ide.until(b"EMBED_TERMINAL_OK", timeout=20)
@@ -870,11 +925,11 @@ class EmbedContracts(unittest.TestCase):
         self.assertIn(b"to stderr", ide.output)
         # 6-7. switch to other panels and come back to the same session
         ide.panel("1")
-        ide.until(b"> EXPLORER")
+        ide.focused("EXPLORER")
         ide.panel("2")
-        ide.until(b"ASSISTANT \xc2\xb7 NORMAL")
+        ide.focused("ASSISTANT")
         ide.panel("3")
-        ide.until(b"> TERMINAL")
+        ide.focused("TERMINAL")
         # 8-9. the same shell: same PID and the variable set before switching
         ide.type(f"printf 'PID_%s_PID X_%s_X\\n' {pid_var} $x\r")
         again = ide.latest(rb"PID_(\d+)_PID X_(\w*)_X")
@@ -890,17 +945,17 @@ class EmbedContracts(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 8, "Ctrl+C did not interrupt sleep")
         # 11. resizing the IDE resizes the shell's PTY (panel rows x width)
         ide.type("stty size | sed 's/^/SIZE_/'\r")
-        ide.latest(rb"SIZE_17 119")
+        ide.latest(rb"SIZE_18 119")  # one more row: no top bar
         ide.resize(30, 100)
         time.sleep(0.3)
         ide.type("stty size | sed 's/^/SIZE_/'\r")
-        ide.latest(rb"SIZE_12 99")
+        ide.latest(rb"SIZE_13 99")
         # 12. leave a foreground and a background job running, then quit
         ide.type(f"sleep 4242{len(marker)} &\r")
         ide.type(f"sleep 4343{len(marker)}\r")
         time.sleep(0.5)
         ide.panel("3")  # back to the editor; the shell keeps running
-        ide.until(b"mNORMAL | [untitled]")
+        ide.editing("[untitled]")
         self.quit(ide)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -928,7 +983,8 @@ class EmbedContracts(unittest.TestCase):
         ide = self.ide()
         ide.keys(ide.esc)
         ide.panel("3")
-        ide.until(b"> TERMINAL | /bin/sh")
+        ide.focused("TERMINAL")
+        ide.shows("· /bin/sh ·")
         # The echoed command line has no SGR; only the output is red/inverse.
         ide.type("printf '\\033[31mRED_%s\\033[0m \\033[7mINV_%s\\033[0m\\n' OK OK\r")
         ide.latest(rb"\x1b\[38;5;1m(?:\x1b\[[0-9;]*m)*RED_OK")
@@ -943,21 +999,22 @@ class EmbedContracts(unittest.TestCase):
         ide = self.ide()
         ide.keys(ide.esc)
         ide.panel("3")
-        ide.until(b"> TERMINAL | /bin/sh")
+        ide.focused("TERMINAL")
+        ide.shows("· /bin/sh ·")
         ide.type("seq -f 'ROW_%03g' 1 120; echo SEQ_DONE\r")
         ide.until(b"SEQ_DONE")
         ide.pump(0.3)
         ide.keys(b"\x1b[5;2~")                      # Shift+PageUp
-        ide.latest(rb"HISTORY \d+/\d+ lines up")
+        ide.expect("scrollback", lambda: re.search(r"HISTORY \d+/\d+", ide.screen()))
         ide.keys(b"\x1b[1;2H")                      # Shift+Home: oldest line
         ide.until(b"ROW_001")
         ide.keys(b"\x1b[6;2~", b"\x1b[1;2B")         # Shift+PageDown, Shift+Down
-        ide.latest(rb"HISTORY \d+/\d+ lines up")
+        ide.expect("scrollback", lambda: re.search(r"HISTORY \d+/\d+", ide.screen()))
         ide.keys(b"\x1b[1;2F")                      # Shift+End: live screen again
-        ide.until(b"/bin/sh | keys go to the shell")
+        ide.expect("the live screen", lambda: "HISTORY" not in ide.screen())
         # Typing while scrolled back returns to the live screen and reaches the shell.
         ide.keys(b"\x1b[5;2~")
-        ide.latest(rb"HISTORY")
+        ide.shows("HISTORY")
         ide.type("printf 'BACK_%s\\n' LIVE\r")
         ide.until(b"BACK_LIVE")
         ide.keys(b"exit\r")
@@ -975,7 +1032,8 @@ class EmbedContracts(unittest.TestCase):
         ide = self.ide()
         ide.keys(ide.esc)
         ide.panel("3")
-        ide.until(b"> TERMINAL | /bin/sh")
+        ide.focused("TERMINAL")
+        ide.shows("· /bin/sh ·")
         # Many lines of history first, so Shift+PageUp would scroll if it were taken.
         ide.type("seq -f 'HIST_%03g' 1 100\r")
         ide.until(b"HIST_100")
@@ -1008,7 +1066,8 @@ class EmbedContracts(unittest.TestCase):
         ide = self.ide()
         ide.keys(ide.esc)
         ide.panel("3")
-        ide.until(b"> TERMINAL | /bin/sh")
+        ide.focused("TERMINAL")
+        ide.shows("· /bin/sh ·")
         ide.type("yes EMBED_FLOOD_LINE\r")
         ide.until(b"EMBED_FLOOD_LINE")
         deadline = time.monotonic() + 3
@@ -1038,12 +1097,12 @@ class EmbedContracts(unittest.TestCase):
         (project / "Makefile").write_text("hello: main.c\n\tgcc -Wall -o hello main.c\n")
         self.env["SHELL"] = "/bin/sh"
         ide = self.ide(cwd=project)
-        ide.until(b"> EXPLORER")
+        ide.focused("EXPLORER")
         # 1-3. create a source file from the explorer
         ide.type("n")
         ide.until(b"Create file")
         ide.type("main.c\r")
-        ide.until(b"NORMAL | main.c")
+        ide.editing("main.c")
         # 4-5. edit (with a deliberate error) and save
         ide.type('i#include <stdio.h>\rint main(void) { puts("SMOKE_OK"); return 0 }')
         ide.keys(ide.esc)
@@ -1051,17 +1110,17 @@ class EmbedContracts(unittest.TestCase):
         ide.until(b"Saved")
         # 6-8. integrated terminal: build, read the compiler error
         ide.panel("3")
-        ide.until(b"> TERMINAL")
+        ide.focused("TERMINAL")
         ide.type("seq -f 'FILL_%03g' 1 60; make\r")
         ide.latest(rb"(?:hello\] Error 1|Error code 1)")  # GNU make / BSD make
         # 9. scroll through history to the start of the output and back
         ide.keys(b"\x1b[5;2~", b"\x1b[1;2H")         # Shift+PageUp, Shift+Home
         ide.until(b"FILL_001")
         ide.keys(b"\x1b[1;2F")
-        ide.until(b"keys go to the shell")
+        ide.expect("the live screen", lambda: "HISTORY" not in ide.screen() and "Alt+3 editor" in ide.screen())
         # 10. back to the editor, fix line 2, save, build with F5 in the IDE
         ide.panel("3")
-        ide.until(b"mNORMAL | main.c")
+        ide.editing("main.c")
         ide.type(":2\r$i;")
         ide.keys(ide.esc)
         ide.type(":w\r")
@@ -1070,7 +1129,7 @@ class EmbedContracts(unittest.TestCase):
         ide.until(b"Finished: exit=Some(0)")
         # run the program in the same shell session
         ide.panel("3")
-        ide.until(b"> TERMINAL")
+        ide.focused("TERMINAL")
         ide.type("./hello; echo RC_$?\r")
         ide.until(b"SMOKE_OK")
         ide.until(b"RC_0")
@@ -1091,13 +1150,13 @@ class EmbedContracts(unittest.TestCase):
         (project / "src" / "main.rs").write_text('fn main() {\n    let x: u32 = "no";\n    println!("{x}");\n}\n')
         ide = self.ide(cwd=project)
         self.open_file(ide, "src/main.rs")
-        ide.until(b"| rust |")
+        ide.shows("rust · LF")
         ide.keys(F5)
         ide.until(b"Failed / cancelled", timeout=120)
         ide.keys(F3)
-        ide.until(b"PROBLEMS")
+        ide.focused("PANEL")
         ide.keys(b"\r")
-        ide.until(b"Ln 2, Col")          # rustc: mismatched types on line 2
+        ide.expect("line 2", lambda: re.search(r"main\.rs .*Ln 2, Col \d+", ide.status()))  # rustc: mismatched types on line 2
         ide.keys(ide.esc)
         ide.type(":2\rdd")
         ide.type('Olet x: u32 = 7;')
@@ -1112,8 +1171,9 @@ class EmbedContracts(unittest.TestCase):
 
     def test_auto_indent_enter_closers_tab_and_shift_tab(self):
         (self.root / "src" / "lib.rs").write_text("")
+        (self.config / "config.toml").write_text("[editor]\nauto_pairs = false\n")
         ide = self.ide(args=["src/lib.rs"])
-        ide.until(b"NORMAL | src/lib.rs")
+        ide.editing("lib.rs")
         ide.type("i")
         for line in ["fn main() {", "if ok {", "run();"]:
             ide.type(line)
@@ -1148,14 +1208,15 @@ class EmbedContracts(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text)
         ide = self.ide(args=[path])
-        ide.until(b"NORMAL |")
+        ide.expect("the editor", lambda: " NORMAL " in ide.screen())
         ide.type(f"{line}GA")
         ide.keys(b"\r")
         for ch in typed:
             ide.type(ch)
             ide.pump(0.1)
-        ide.until(f"{server} · ".encode(), timeout=60)
-        self.assertIn(expect_label.encode(), ide.output[ide.offset - 4000:])
+        # Earlier keystrokes may show a popup without the item; wait for the one with it.
+        ide.expect(f"{server} completion offering {expect_label}",
+                   lambda: f"{server} · " in ide.screen() and expect_label in ide.screen(), 60)
         ide.keys(b"\x1b[B")           # Down selects the first item
         ide.keys(b"\t")               # Tab accepts it
         ide.keys(ide.esc)
@@ -1192,11 +1253,13 @@ class EmbedContracts(unittest.TestCase):
         project = self.root / "asm"
         shutil.copytree(example, project)
         ide = self.ide(cwd=project, args=["hello-nasm.asm"])
-        ide.until(b"NORMAL | hello-nasm.asm | asm")
+        ide.editing("hello-nasm.asm")
+        ide.shows("asm · LF")
         # Branch mnemonics get their own colour; `:label` jumps to a label.
         self.assertIn(b"js", ide.output)
         ide.type(":label .fail\r")
-        ide.until(b"Ln 21, Col 1 | Ctrl+K commands | .fail: line 21")
+        ide.cursor(21, 1)
+        ide.shows(".fail: line 21")
         # Completion offers this file's labels and the dialect's mnemonics.
         ide.type("o")
         ide.type("jmp .ex")
@@ -1214,12 +1277,14 @@ class EmbedContracts(unittest.TestCase):
         ide.keys(F5)
         ide.until(b"Failed / cancelled", timeout=60)
         ide.keys(F3)
-        ide.until(b"PROBLEMS")
+        ide.focused("PANEL")
         ide.until(b"instruction expected")
         ide.keys(b"\r")
-        ide.until(b"Ln 14, Col 1")
+        ide.shows("Opened ")  # jumped from PROBLEMS into the source
         ide.type("dd:w\r")
         ide.until(b"Saved")
+        # `dd` removed the line with the mistake, so the jump landed on it.
+        self.assertNotIn("movv", self.on_disk(project / "hello-nasm.asm", lambda t: "movv" not in t))
         ide.keys(F5)
         ide.until(b"Finished: exit=Some(0)", timeout=60)
         self.quit(ide)
@@ -1243,7 +1308,7 @@ class EmbedContracts(unittest.TestCase):
         (project / "Makefile").write_text("prog: main.c\n\tgcc -O0 -g -o prog main.c\n")
         (project / "main.c").write_text("int twice(int x) { return 2 * x; }\nint main(void) { return twice(0); }\n")
         ide = self.ide(cwd=project, args=["main.c"])
-        ide.until(b"NORMAL | main.c")
+        ide.editing("main.c")
         ide.keys(F5)
         ide.until(b"Finished: exit=Some(0)", timeout=60)
         before = (project / "prog").read_bytes()
@@ -1262,7 +1327,7 @@ class EmbedContracts(unittest.TestCase):
         ide.type("\r")
         ide.until(b"HEX | prog")
         ide.type("q")
-        ide.until(b"NORMAL | main.c")
+        ide.editing("main.c")
         self.quit(ide)
         self.assertEqual((project / "prog").read_bytes(), before, "viewing changed the binary")
 
@@ -1303,7 +1368,7 @@ class EmbedContracts(unittest.TestCase):
         ide = self.ide()
         ide.keys(ide.esc)
         ide.panel("2")
-        ide.until(b"ASSISTANT \xc2\xb7 NORMAL")
+        ide.focused("ASSISTANT")
         ide.type("unsent draft")
         ide.hide("2")
         ide.until(b"AI panel hidden, chat kept")
@@ -1311,7 +1376,7 @@ class EmbedContracts(unittest.TestCase):
         self.until_panel(ide, "› unsent draft")
         ide.keys(ide.esc)
         ide.panel("3")
-        ide.until(b"> TERMINAL")
+        ide.focused("TERMINAL")
         ide.type("printf 'KEEP_%s\\n' ME\r")
         ide.until(b"KEEP_ME")
         ide.type("printf 'PID_%s_PID\\n' $$\r")
@@ -1327,12 +1392,12 @@ class EmbedContracts(unittest.TestCase):
         ide.until(b"Explorer hidden")
         # Separate presses (released digit, then Ctrl+Alt+Delete) never hide.
         ide.panel("1")
-        ide.until(b"> EXPLORER")
+        ide.focused("EXPLORER")
         ide.keys(CTRL_ALT_DELETE, CTRL_ALT_DELETE_RELEASE)
         time.sleep(0.3)
         self.assertNotIn(b"CONFIRM", ide.output[ide.offset:], "Ctrl+Alt+Delete opened the delete prompt")
         ide.keys(ide.esc)
-        ide.until(b"mNORMAL | [untitled]")
+        ide.editing("[untitled]")
         ide.pump(0.3)
         self.assertIn("notes.txt", ide.screen(), "the explorer was hidden by separate presses")
         self.quit(ide)
@@ -1340,25 +1405,25 @@ class EmbedContracts(unittest.TestCase):
     def test_legacy_terminal_switches_panels_with_alt_digits(self):
         ide = self.ide(keyboard="legacy")
         ide.keys(ide.esc)
-        ide.until(b"mNORMAL | [untitled]")
+        ide.editing("[untitled]")
         # A legacy terminal sends ESC 1 for both Alt+1 and Ctrl+Alt+1: that is
         # the fallback for the chord it cannot report.
         ide.keys(b"\x1b1")
-        ide.until(b"> EXPLORER")
+        ide.focused("EXPLORER")
         ide.keys(b"\x1b1")
-        ide.until(b"mNORMAL | [untitled]")
+        ide.editing("[untitled]")
         ide.keys(b"\x1b3")
-        ide.until(b"> TERMINAL")
-        ide.until(b"Alt+3 back to editor")
+        ide.focused("TERMINAL")
+        ide.shows("Alt+3 editor")
         ide.type("printf 'LEGACY_%s\\n' OK\r")
         ide.until(b"LEGACY_OK")
         ide.keys(b"\x1b3")
-        ide.until(b"mNORMAL | [untitled]")
+        ide.editing("[untitled]")
         # The command fallback hides panels everywhere; the shell keeps running.
         ide.type(":hide_terminal\r")
         ide.until(b"Terminal hidden, shell running (Alt+3")
         ide.keys(b"\x1b3")
-        ide.until(b"> TERMINAL")
+        ide.focused("TERMINAL")
         ide.keys(b"exit\r")
         ide.until(b"shell ended")
         ide.keys(ide.esc)
@@ -1370,26 +1435,27 @@ class EmbedContracts(unittest.TestCase):
     def test_unsaved_edits_survive_panel_switching_then_save_and_reopen(self):
         (self.root / "main.c").write_text("int main(void) {\n    return 0;\n}\n")
         ide = self.ide(args=["main.c"])
-        ide.until(b"NORMAL | main.c | c |")
+        ide.editing("main.c")
+        ide.shows("c · LF")
         ide.keys(b"O")
         ide.type("// edited")
         ide.keys(ide.esc)
-        ide.until(b"NORMAL | main.c [+]")
-        for digit, marker in (("1", b"> EXPLORER"), ("2", b"ASSISTANT \xc2\xb7"), ("3", b"> TERMINAL")):
+        ide.editing("main.c", modified=True)
+        for digit, panel in (("1", "EXPLORER"), ("2", "ASSISTANT"), ("3", "TERMINAL")):
             ide.panel(digit)
-            ide.until(marker)
+            ide.focused(panel)
         ide.type("printf 'RAN_%s\\n' CMD\r")
         ide.until(b"RAN_CMD")
         for digit in "123":
             ide.hide(digit)
         # Hiding panels never closes documents or drops unsaved changes.
-        ide.latest(rb"NORMAL \| main\.c \[\+\][^\x1b]*Terminal hidden")
+        ide.expect("the unsaved main.c", lambda: "main.c ●" in ide.status() and "Terminal hidden" in ide.status())
         self.assertEqual((self.root / "main.c").read_text(), "int main(void) {\n    return 0;\n}\n")
         # Quitting with unsaved changes asks first; cancelling keeps the edit.
         ide.keys(ide.ctrl("q"))
         ide.until(b"Discard ALL unsaved documents")
         ide.keys(b"n")
-        ide.until(b"NORMAL | main.c [+]")
+        ide.editing("main.c", modified=True)
         ide.type(":w\r")
         ide.until(b"Saved")
         self.quit(ide)
@@ -1397,7 +1463,8 @@ class EmbedContracts(unittest.TestCase):
                          "// edited\nint main(void) {\n    return 0;\n}\n")
         ide = self.ide(args=["main.c"])
         ide.until(b"// edited")
-        ide.until(b"NORMAL | main.c | c |")
+        ide.editing("main.c")
+        ide.shows("c · LF")
         self.quit(ide)
 
     # --- embed <path> -------------------------------------------------------------
@@ -1408,21 +1475,21 @@ class EmbedContracts(unittest.TestCase):
             (self.root / name).write_text("int x;\n")
         for name in names:
             ide = self.ide(args=[name])
-            ide.until(f"NORMAL | {name}".encode())
+            ide.editing(name)
             self.quit(ide)
             self.assertEqual((self.root / name).read_text(), "int x;\n", "opening modified a file")
         outside = Path(self.directory.name) / "elsewhere" / "kernel"
         outside.mkdir(parents=True)
         (outside / "main.c").write_text("int k;\n")
         ide = self.ide(args=[outside / "main.c"])  # absolute path outside cwd
-        ide.until(b"| kernel |")  # workspace = the file's directory
-        ide.until(b"NORMAL | main.c")
+        ide.workspace("kernel")  # workspace = the file's directory
+        ide.editing("main.c")
         self.quit(ide)
         project = self.root / "my-project"
         project.mkdir()
         (project / "only-here.txt").write_text("x\n")
         ide = self.ide(args=["./my-project/"])
-        ide.until(b"| my-project |")
+        ide.workspace("my-project")
         ide.until(b"only-here.txt")
         self.quit(ide)
         # A missing file in an existing directory becomes a new buffer, written on :w.
@@ -1448,7 +1515,8 @@ class EmbedContracts(unittest.TestCase):
             'if [[ -d "$DIR" ]]; then\n    echo "in $DIR" >&2\nfi\nexit 0\n')
         self.env["COLORTERM"] = "truecolor"
         ide = self.ide(args=["launch.sh"])
-        ide.until(b"NORMAL | launch.sh | shell |")
+        ide.editing("launch.sh")
+        ide.shows("sh · LF")
         colours = set(re.findall(rb"\x1b\[38;2;(\d+;\d+;\d+)m", bytes(ide.output)))
         self.assertGreaterEqual(len(colours), 6, colours)
         # Editing and saving still work with highlighting on.
@@ -1470,7 +1538,8 @@ class EmbedContracts(unittest.TestCase):
         try:
             ide.keys(ide.esc)
             ide.panel("3")
-            ide.until(b"> TERMINAL | /bin/sh")
+            ide.focused("TERMINAL")
+            ide.shows("· /bin/sh ·")
             tag = f"4444{os.getpid()}"
             ide.type(f"sleep {tag} &\r")
             time.sleep(0.3)

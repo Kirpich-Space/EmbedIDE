@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -29,8 +29,6 @@ const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_DIAGNOSTICS: usize = 100;
 /// Hard timeout per background syntax check.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Result emitted by a finished background check.
 #[derive(Debug)]
@@ -155,12 +153,27 @@ impl Drop for Runner {
     }
 }
 
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+/// A uniquely named directory only this user can enter, removed on drop.
+fn private_temp_dir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("embedide-livecheck-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
     }
+    builder.tempdir()
+}
+
+/// Where the checker runs. Python puts its working directory on `sys.path` before 3.11 even for
+/// `-c`, so it gets an empty directory: neither project files nor the buffer can shadow modules.
+fn working_dir(job: &CheckJob, tmp_dir: &Path) -> Option<PathBuf> {
+    if job.language != "python" {
+        return Some(job.root.clone());
+    }
+    let dir = tmp_dir.join(".cwd");
+    fs::create_dir(&dir).ok()?;
+    Some(dir)
 }
 
 /// Build the command `(program, args)` for checking `tmp_file` without creating project artifacts.
@@ -273,7 +286,13 @@ except SyntaxError as e:\n\
  sys.exit(1)\n";
             Some((
                 program,
-                vec!["-c".into(), script.into(), tmp_file.display().to_string()],
+                // Isolated mode: ignore PYTHON* variables and the user site directory.
+                vec![
+                    "-I".into(),
+                    "-c".into(),
+                    script.into(),
+                    tmp_file.display().to_string(),
+                ],
             ))
         }
         "sh" | "bash" | "shell" if matches!(ext.as_str(), "sh" | "bash") => {
@@ -335,11 +354,8 @@ fn run_check(job: &CheckJob, cancelled: &AtomicBool) -> Option<Vec<Diagnostic>> 
     if cancelled.load(Ordering::Acquire) {
         return None;
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir =
-        std::env::temp_dir().join(format!("embedide-livecheck-{}-{seq}", std::process::id()));
-    fs::create_dir_all(&tmp_dir).ok()?;
-    let _guard = TempDirGuard(tmp_dir.clone());
+    let guard = private_temp_dir().ok()?;
+    let tmp_dir = guard.path().to_path_buf();
 
     let file_name = job
         .path
@@ -360,7 +376,7 @@ fn run_check(job: &CheckJob, cancelled: &AtomicBool) -> Option<Vec<Diagnostic>> 
 
     let mut cmd = Command::new(&program);
     cmd.args(&args)
-        .current_dir(&job.root)
+        .current_dir(working_dir(job, &tmp_dir)?)
         .stdin(Stdio::null())
         .stdout(Stdio::from(out_file))
         .stderr(Stdio::from(err_file));
@@ -529,6 +545,41 @@ Error: Symbol 'result' at (1) has no IMPLICIT type
         assert_eq!(diags[0].line, 6);
         assert_eq!(diags[1].file.as_deref(), Some(real.as_path()));
         assert_eq!(diags[1].line, 10);
+    }
+
+    fn job(language: &str, file: &str) -> CheckJob {
+        CheckJob {
+            generation: 1,
+            path: PathBuf::from("/work/proj").join(file),
+            root: PathBuf::from("/work/proj"),
+            language: language.into(),
+            contents: String::new(),
+            compilers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn python_check_is_isolated_and_runs_outside_the_project() {
+        let tmp = private_temp_dir().unwrap();
+        let python = job("python", "ast.py");
+        let cwd = working_dir(&python, tmp.path()).unwrap();
+        assert!(cwd.starts_with(tmp.path()));
+        assert_eq!(fs::read_dir(&cwd).unwrap().count(), 0);
+        if let Some((_, args)) = check_command(&python, tmp.path(), &tmp.path().join("ast.py")) {
+            assert_eq!(args[..2], ["-I".to_string(), "-c".to_string()]);
+        }
+        let shell = job("sh", "run.sh");
+        assert_eq!(working_dir(&shell, tmp.path()), Some(shell.root.clone()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_directories_are_unique_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (a, b) = (private_temp_dir().unwrap(), private_temp_dir().unwrap());
+        assert_ne!(a.path(), b.path());
+        let mode = fs::metadata(a.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

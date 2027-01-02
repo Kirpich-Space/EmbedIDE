@@ -29,6 +29,42 @@ validated before it is written.
 
 ## User config: `config.toml`
 
+### `[native]`: programs the IDE may run
+
+Opening a directory must not run what the directory names, so these settings are read **only** from your
+`config.toml`. In `embedide.json` / `embedide.local.json` they are ignored (the IDE says which).
+
+```toml
+[native.tools]                      # replaces make, cargo, rg, probe-rs, …
+make = "/opt/gmake"
+
+[native.environment]                # for builds, tasks and the integrated terminal
+CC = "clang"
+
+[native.binary]
+objdump = "/opt/cross/bin/objdump"  # also llvm_objdump
+
+[native.completion.servers.c]       # command, args, initialization_options
+command = "/opt/llvm/bin/clangd"
+args = ["--background-index"]
+```
+
+**Moving settings out of a project file.** If the IDE reports ignored settings, delete them from the
+`native` object of `embedide.json` / `embedide.local.json` and add them to `config.toml`:
+
+| In `embedide.json` (`native` object) | In `config.toml` |
+|---|---|
+| `"tools": { "make": "/opt/gmake" }` | `[native.tools]` → `make = "/opt/gmake"` |
+| `"completion": { "servers": { "c": { "command": "clangd" } } }` | `[native.completion.servers.c]` → `command = "clangd"` |
+| `"binary": { "objdump": "…", "llvm_objdump": "…" }` | `[native.binary]` → `objdump = "…"`, `llvm_objdump = "…"` |
+| `"environment": { "CC": "clang" }` | `[native.environment]` → `CC = "clang"` |
+
+These settings then apply to every project you open.
+
+A project's `native.environment` keeps ordinary variables only: loader and `PATH` variables are an error
+as before, and variables that choose which code runs (`CC`, `RUSTFLAGS`, `MAKEFLAGS`, `GIT_*`, `CARGO_*`,
+`PYTHON*`, …) are ignored. A project may still disable a language server with `"command": ""`.
+
 ### `[toolchains]`
 
 | Key | Default | Meaning |
@@ -115,7 +151,7 @@ ignored by git: use it for machine-specific values.
     "keys": { "build": "F12", "focus_assistant": "alt+5" },
     "indent": { "auto": true, "width": 4, "style": "detect" },
     "completion": { "auto": true, "min_chars": 2, "lsp": true,
-      "servers": { "c": { "command": "clangd", "args": ["--background-index"] } } },
+      "servers": { "zig": { "command": "" } } },
     "asm": { "syntax": "auto" },
     "binary": { "bytes_per_row": 16, "allow_edit": true, "disasm_syntax": "att" },
     "serial": { "port": "/dev/ttyUSB0", "baud": 115200 },
@@ -128,7 +164,7 @@ ignored by git: use it for machine-specific values.
 | Key | Default | Meaning |
 |---|---|---|
 | `version` | `1` | schema version (must be 1) |
-| `theme` | `dark` | `dark`, `light` or `mono` (inverse video only); `:theme` cycles |
+| `theme` | `dark` | `dark` / `obsidian-amber`, `light` or `mono` (inverse video only); `:theme` cycles; `[ui] theme` in `config.toml` wins ([theme and `[ui]`](tui.md#theme)) |
 | `tab_width` | `4` | display width of a tab, 1–16 |
 | `mouse` | `true` | capture the mouse: click, wheel, drag-select in the AI panel; `:mouse` toggles |
 | `keys.<command>` | — | rebind a command ID (see [keys](keys.md#command-ids)) to `F1`–`F12`, `ctrl+<letter>`, `ctrl+space`, ``alt+\``, `alt+<digit>` or `ctrl+alt+<digit>`; chords must be unique |
@@ -138,16 +174,16 @@ ignored by git: use it for machine-specific values.
 | `completion.auto` | `true` | popup while typing |
 | `completion.min_chars` | `2` | letters typed before the popup opens |
 | `completion.lsp` | `true` | use language servers (rust-analyzer, clangd, zls) when installed |
-| `completion.servers.<lang>` | — | `command`, `args`, `initialization_options` of a language server |
+| `completion.servers.<lang>` | — | only `"command": ""` (disable); commands go in `config.toml` `[native]` |
 | `asm.syntax` | `auto` | assembly dialect: `auto` (detected per file), `nasm`, `gas-att`, `gas-intel`, `arm`, `aarch64`, `riscv` |
 | `binary.bytes_per_row` | `16` | HEX view width |
 | `binary.allow_edit` | `true` | permit HEX editing (saves still need confirmation) |
 | `binary.disasm_syntax` | `att` | `att` or `intel` |
-| `binary.objdump`, `binary.llvm_objdump` | auto | disassembler paths |
+| `binary.objdump`, `binary.llvm_objdump` | auto | `config.toml` `[native.binary]` only |
 | `serial.*` | 115200 8N1, receive-only | `port`, `baud`, `data_bits`, `parity`, `stop_bits`, `flow_control`, `line_ending`, `receive_only` |
 | `debug.*` | gdb on `127.0.0.1:3333` | `gdb`, `openocd`, `configs`, `remote`, `elf` — started only by explicit commands |
 | `tasks.<name>` | — | explicit tasks (`program`, `args`; no shell) shown in the command palette |
-| `profiles`, `targets`, `environment`, `tools`, `build_directory`, `cmake_*` | — | legacy build settings for Make/CMake/Cargo projects |
+| `profiles`, `targets`, `environment`, `build_directory`, `cmake_*` | — | legacy build settings for Make/CMake/Cargo projects (`environment` is filtered, see above; `tools` is `config.toml` only) |
 
 ## Environment variables
 

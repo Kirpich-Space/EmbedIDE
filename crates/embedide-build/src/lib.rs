@@ -125,15 +125,16 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    /// Create the output directory and its clean marker. Call before running
+    /// Create the output directory and, only when this call created it, its clean marker: a
+    /// directory that already existed is never claimed for `embed clean`. Call before running
     /// [`Prepared::steps`] with your own process runner; [`run`] does this itself.
     pub fn begin(&self) -> Result<()> {
         if let Some(out) = &self.output_root {
+            let created = !out.exists();
             std::fs::create_dir_all(out)?;
-            let marker = out.join(OUTPUT_MARKER);
-            if !marker.exists() {
+            if created {
                 std::fs::write(
-                    &marker,
+                    out.join(OUTPUT_MARKER),
                     "Created by EmbedIDE; `embed clean` may delete this directory.\n",
                 )?;
             }
@@ -826,6 +827,21 @@ pub enum CleanAction {
     Nothing(String),
 }
 
+/// The first top-level entry of a native output directory that builds do not create: anything
+/// but the marker and one real directory per profile.
+fn foreign_entry(out: &Path, manifest: &Manifest) -> Result<Option<String>> {
+    for entry in std::fs::read_dir(out)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let profile =
+            manifest.profiles.contains_key(&name) || matches!(name.as_str(), "debug" | "release");
+        if name != OUTPUT_MARKER && !(profile && entry.file_type()?.is_dir()) {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
 /// Decide how to clean. Only directories carrying [`OUTPUT_MARKER`] inside
 /// the project root are ever deleted; other systems use their own command.
 pub fn plan_clean(root: &Path, manifest: Option<&Manifest>) -> Result<CleanAction> {
@@ -864,6 +880,15 @@ pub fn plan_clean(root: &Path, manifest: Option<&Manifest>) -> Result<CleanActio
                 canon.display()
             )));
         }
+        // Older releases also marked directories that already existed, so look inside.
+        if let (false, Some(m)) = (is_cmake, manifest) {
+            if let Some(entry) = foreign_entry(&canon, m)? {
+                return Err(Error(format!(
+                    "Refusing to delete {}: '{entry}' is not a build profile output. Remove it yourself if intended",
+                    canon.display()
+                )));
+            }
+        }
         return Ok(CleanAction::Remove(canon));
     }
     let detected = embedide_core::Project::open(&root).ok();
@@ -893,6 +918,82 @@ pub fn plan_clean(root: &Path, manifest: Option<&Manifest>) -> Result<CleanActio
             "Zig projects: remove zig-out/ and .zig-cache/ yourself if needed".into(),
         ),
     })
+}
+
+#[cfg(test)]
+mod clean_tests {
+    use super::*;
+
+    fn project(name: &str, output: &str) -> (PathBuf, Manifest) {
+        let dir = std::env::temp_dir().join(format!(
+            "embedide-build-clean-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = Manifest::parse(&format!(
+            "schema = 1\n[project]\nname = \"p\"\nlanguage = \"c\"\n[build]\noutput = \"{output}\"\n[profiles.debug]\n"
+        ))
+        .unwrap();
+        (dir, manifest)
+    }
+
+    fn begin(root: &Path, output: &str) {
+        Prepared {
+            root: root.into(),
+            system: BuildKind::Native,
+            profile: "debug".into(),
+            toolchains: Vec::new(),
+            steps: Vec::new(),
+            env: BTreeMap::new(),
+            artifact: None,
+            up_to_date: 0,
+            parallel_compile_count: 0,
+            jobs: 1,
+            stamps: Vec::new(),
+            output_root: Some(root.join(output)),
+            dirs: vec![root.join(output).join("debug")],
+        }
+        .begin()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_directory_that_existed_before_the_build_is_never_cleaned() {
+        for (name, file) in [("filled", Some("guide.md")), ("empty", None)] {
+            let (root, manifest) = project(name, "docs");
+            std::fs::create_dir_all(root.join("docs")).unwrap();
+            if let Some(file) = file {
+                std::fs::write(root.join("docs").join(file), "keep").unwrap();
+            }
+            begin(&root, "docs");
+            assert!(!root.join("docs").join(OUTPUT_MARKER).exists());
+            assert!(plan_clean(&root, Some(&manifest)).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn a_marker_in_a_directory_with_other_files_does_not_allow_deletion() {
+        let (root, manifest) = project("legacy", "docs");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs").join(OUTPUT_MARKER), "x").unwrap();
+        std::fs::write(root.join("docs/guide.md"), "keep").unwrap();
+        let error = plan_clean(&root, Some(&manifest)).unwrap_err();
+        assert!(error.to_string().contains("guide.md"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_directory_the_build_created_is_cleaned() {
+        let (root, manifest) = project("fresh", "out");
+        begin(&root, "out");
+        assert!(matches!(
+            plan_clean(&root, Some(&manifest)).unwrap(),
+            CleanAction::Remove(dir) if dir.ends_with("out")
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]

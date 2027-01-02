@@ -39,8 +39,31 @@ embed ai agent --provider claude-code --fix "make test" "the ring buffer tests f
 ```
 
 `embed ai agent` exits 0 when the task (and the `--fix` check) succeeded; `--json` prints a summary
-(`changes`, `commands`, `failed_commands`, `denied`, `session`, `errors`). Without a terminal on stdin
-every request that needs approval is refused.
+(`changes`, `commands`, `failed_commands`, `denied`, `session`, `errors`). Unless both stdin and
+stderr are terminals, every request that needs approval is refused. Ctrl+C, SIGTERM and SIGHUP stop
+the agent and what it started.
+
+## The project does not configure the agent
+
+A cloned repository must not decide what the agent may do. Real runs of Claude Code 2.1.311 and Codex
+CLI 0.180.0 against a local mock API showed that, left alone, project files can run hooks and MCP
+servers at startup, redirect API requests (`env.ANTHROPIC_BASE_URL`), and let commands run without
+asking EmbedIDE (`.claude/settings.local.json` allow rules) or outside Codex's sandbox
+(`.codex/rules`, even under `read-only`). EmbedIDE therefore starts the CLIs as follows:
+
+| CLI | Started with | If the installed CLI lacks the option |
+|---|---|---|
+| Claude Code | `--setting-sources user` (agent and chat), plus `--strict-mcp-config` under `read-only` | agent mode is refused while the project has `.claude/settings.json`, `.claude/settings.local.json` or `.mcp.json` |
+| Codex CLI | `--ignore-rules` and the workspace and its parents marked `untrusted` for this run (`-c projects={…}`), so `.codex/` is not loaded even if you trusted the project in Codex | agent mode is refused while the project has `.codex/` |
+| Antigravity | no such option is known | agent mode is refused while the project has `.agents/hooks.json`, `.agents/mcp_config.json`, `.agent/hooks.json` or `.gemini/settings.json` |
+
+As a result the CLIs no longer load project settings, project slash commands, project skills or nested
+memory files. The workspace's root `CLAUDE.md` (Claude Code) or `AGENTS.md` (Codex) is passed on by
+EmbedIDE, up to 32 KiB, marked as untrusted notes. **Your own** configuration (`~/.claude`,
+`~/.codex`) still applies, including any allow rules you added there.
+
+`ai.agent.allow_commands` is read only from your `config.toml`. Nothing in `embedide.toml`,
+`embedide.json`, `AGENTS.md` or a skill (`allowed-tools` is ignored) widens permissions.
 
 ## Policies
 
@@ -56,26 +79,45 @@ lists them) or `embed ai agent --policy`.
 **What asks under `workspace-write` (Claude Code).** Every tool call that Claude Code's own rules do
 not allow reaches EmbedIDE (Agent SDK host protocol: `--input-format stream-json`,
 `--permission-prompt-tool stdio`, `--permission-mode manual`). EmbedIDE parses shell commands without
-running a shell (quotes, `&&`, `|`, `;`, redirections, `for … do … done`) and classifies each part:
+running a shell (quotes, comments, line continuations, `&&`, `|`, `;`, redirections, `for … do … done`)
+and classifies each part:
 
-- allowed: reading/searching (`ls`, `cat`, `grep`, `rg`, `find` without `-delete`/`-exec`, `git
-  status/diff/log/show`), builds and tests (`make`, `cmake`, `ninja`, `cargo build/test/check/clippy`,
-  `zig build/test`, `gcc`, `clang`, `cc`, `as`, `nasm`, `ld`, `objdump`, cross tools such as
-  `arm-none-eabi-gcc`, `python3 -m pytest`, `qemu-*`, EmbedIDE's own `embed build` / `embed clean` / `embed doctor` / `embed project info`), running programs inside the workspace
-  (`./app`), `mkdir`/`cp`/`mv`/`touch` inside the workspace, and the names in `ai.agent.allow_commands`;
-- asks: deleting or overwriting data (`rm`, `dd`, `truncate`, `find -delete`, `git reset/clean/checkout
-  /push/commit/stash`), privileges or other processes (`sudo`, `chown`, `kill`, `systemctl`), network
-  and installs (`curl`, `wget`, `ssh`, `pip`, `npm`, `cargo install`, `git fetch/pull`), **hardware**
-  (`openocd`, `probe-rs`, `st-flash`, `esptool`, `avrdude`, `picotool`, `dfu-util`, serial terminals),
-  nested shells and interpreters (`bash -c`, `eval`, `xargs`, `perl`, `node`), command substitution and
-  here-documents, any path outside the workspace (absolute, `..`, `~`, `$HOME`, symlinks are resolved),
-  `.git` internals, `.env` files and keys, the network tools `WebFetch`/`WebSearch`, MCP tools, and any
-  command not on the list;
+- allowed: reading/searching (`ls`, `cat`, `grep`, `rg`, `sed -n`, `find`, `git status/diff/log/show`)
+  **with listed options**; builds and tests (`make`, `cmake`, `ninja`, `cargo build/test/check/clippy`,
+  `zig build/test`, `go build/test`, `gcc`, `clang`, `cc`, `as`, `nasm`, `ld`, cross tools such as
+  `arm-none-eabi-gcc`, `python3 -m pytest`, `qemu-*`, EmbedIDE's own `embed build` / `embed clean` /
+  `embed doctor` / `embed project info`), running programs inside the workspace (`./app`),
+  `mkdir`/`cp`/`mv`/`touch` inside the workspace, and the names in `ai.agent.allow_commands`;
+- patterns (`ls *.c`, `cp * build`) are expanded by EmbedIDE against the real files, as a shell without
+  `dotglob` would; they run without asking only if **every** match stays inside the workspace after
+  symlinks, is not sensitive and does not start with `-`. `**`, `.*`, `..` in a pattern, more than 1000
+  matches, or a pattern after an earlier part of the line that may have changed files ask;
+- asks: any unlisted option of a read command; shell expansions (`$`, `{}`), subshells, command
+  substitution and here-documents; setting variables other than `LANG`, `LC_*`, `TERM`, `RUST_LOG` and
+  a few like them; interpreters and free-form tools (`python3 -c`, scripts, `awk`, `tar`, `go run`,
+  `cmake -P/-E`, `bash -c`, `eval`, `env`, `xargs`, `node`); `git -c`, `find -exec/-delete`;
+- asks, because it picks another program: `CC=`, `SHELL=`, `CMAKE_*_COMPILER=` and similar unless the
+  value is a known compiler, `make --eval`, `cargo --config`, `-wrapper`, `-fplugin`, `-B`, `-load`;
+- asks, because it leaves the workspace: any path outside it (absolute, `..`, `~`, `$HOME`, symlink
+  chains are resolved), `cp -L`, `zip -r` without `-y`, a symlink whose target (relative to the link's
+  directory) is outside, `ln -s` inside a compound line, `cp` onto an existing outward link,
+  `install`/`uninstall` targets;
+- asks, **hardware** (never remembered by "allow similar"): `openocd`, `probe-rs`, `st-flash`,
+  `st-util`, `esptool`, `avrdude`, `picotool`, `dfu-util`, serial terminals, `gdb`/`lldb` (cross ones
+  too), any argument naming `/dev/tty*`, `/dev/cua*`, `/dev/serial*`, `/dev/hidraw*`, `/dev/bus/usb`,
+  `/dev/sd*` or `/dev/mem`, build targets such as `flash`, `upload`, `erase`, `debug`, `monitor`,
+  workspace scripts named like flashers, `cargo flash/embed`, `cargo run/test` with a `runner` in
+  `.cargo/config`, `embed debug`, `embed serial`;
+- asks: deleting or overwriting data (`rm`, `dd`, `truncate`, `git reset/clean/checkout/push/commit/
+  stash`), privileges or other processes (`sudo`, `chown`, `kill`, `systemctl`), network and installs
+  (`curl`, `wget`, `ssh`, `pip`, `npm`, `cargo install`, `git fetch/pull`), `.git` internals, `.env`
+  files and keys, **changes to agent configuration** (`.claude/settings*.json`, `.mcp.json`,
+  `.codex/config.toml`, …), `WebFetch`/`WebSearch`, MCP tools, and any command not on the list;
 - refused: interactive questions (`AskUserQuestion`; the agent asks in its reply instead).
 
-These rules only narrow what Claude Code allows. EmbedIDE never passes
-`--dangerously-skip-permissions`, `bypassPermissions` or Codex's `--dangerously-bypass-approvals-and-sandbox`,
-and Claude Code's own safety checks (for example on its configuration directory) still apply.
+Under `read-only` only the reads are allowed (including checked patterns); everything else is refused
+with the reason. EmbedIDE never passes `--dangerously-skip-permissions`, `bypassPermissions` or Codex's
+`--dangerously-bypass-approvals-and-sandbox`.
 
 **Codex under `workspace-write`.** `codex exec` has no channel for per-command approval, so EmbedIDE
 runs it with approvals `never`: whatever the sandbox does not allow fails and the model is told so;
@@ -88,13 +130,32 @@ should be confirmed.
 A request that needs your decision appears in the panel:
 
 ```text
-  ⚠ Approval needed: $ rm -rf build
-    why: rm deletes or overwrites data
-    y allow once · a allow similar Bash requests · n deny · /cancel stop
+  ⚠ Approval needed: $ make all && rm -rf build
+    why: in `rm -rf build`: rm deletes or overwrites data
+    y allow once · n deny · /cancel stop (asked every time)
 ```
 
-Press **y**, **a** (allow this and similar requests — same tool and program — for the rest of the
-session) or **n** while the input line is empty, or type `/approve`, `/allow-similar`, `/deny
+or, when it can be remembered:
+
+```text
+  ⚠ Approval needed: $ cargo test
+    why: run a command
+    y allow once · a allow similar · n deny · /cancel stop
+    a remembers for this session: `cargo test` with any options
+```
+
+**a** remembers only what the last line says:
+
+| Request | Remembered |
+|---|---|
+| a file edit inside the workspace | every file edit inside the workspace |
+| a build tool (`make all`, `cargo test`) | that subcommand or target, with any options |
+| a compiler | that compiler on workspace files |
+| a workspace program (`./app`) | that path with any arguments |
+| another command, network or MCP tool | exactly the same request |
+| hardware, deleting, privileges, network commands, shells, interpreters, wrappers, compound or redirected lines, outside or sensitive paths | nothing: asked every time |
+
+Press **y**, **a** or **n** while the input line is empty, or type `/approve`, `/allow-similar`, `/deny
 [reason]`. The status bar shows the request and the AI panel opens even if it was hidden. Nothing else
 can be typed to the agent until you answer. A denial is final for that turn; the agent is told not to
 work around it. Time spent waiting for you does not count against `ai.agent.timeout_secs`.
@@ -157,11 +218,16 @@ remembers earlier work. `/new` starts over; switching backend or project starts 
 
 ## Review, revert and the editor
 
-Before each task EmbedIDE snapshots the workspace's text files (generated directories such as `.git`,
-`target`, `build`, `node_modules`, `zig-out` are skipped; files over 1 MiB are tracked by size and
-time only). Afterwards it compares, whatever tool or command made the change. Limits:
+Before each task EmbedIDE snapshots the workspace's files and symbolic links (generated directories
+such as `.git`, `target`, `build`, `node_modules`, `zig-out` are skipped; files over 1 MiB are tracked
+by size and time only). Afterwards it compares, whatever tool or command made the change, including
+permission bits and link targets. A rename shows as a deletion and an addition. Links are never
+followed. `/revert` refuses when you changed the file after the agent, when a deleted file exists
+again, when a directory above it has become a symbolic link, and for changed files that were already
+over 1 MiB before the task. Limits:
 `ai.agent.snapshot_max_bytes` (64 MiB) and `snapshot_max_files` (20 000); beyond them files are tracked
-by metadata only and the panel says the review is partial.
+by metadata only and the panel says the review is partial. A task that changes nothing keeps the
+previous review.
 
 Open buffers whose files changed are reloaded when they have no unsaved edits; a buffer with unsaved
 edits is never replaced (the status bar names it). Saving such a buffer later is protected by the
@@ -169,22 +235,28 @@ editor's usual check against files changed on disk.
 
 ## Cancellation and limits
 
-`/cancel` (or F8, or quitting the IDE) stops the CLI's whole process group: SIGTERM, then SIGKILL after
-0.5 s, including compilers or programs the agent started. A turn longer than `ai.agent.timeout_secs`
-(1800 s) is stopped the same way. Output lines from the CLI are bounded (64 MiB per line).
+`/cancel` (or F8, or quitting the IDE) stops the CLI, its process group and every process it started,
+including background commands in their own sessions: they are found through the parent tree and an
+environment marker (`/proc`; `ps` where there is no `/proc`). SIGTERM, then SIGKILL after 0.5 s. The
+same clean-up runs when a turn ends, so nothing an agent started is left running afterwards, including
+a server it was asked to start. A process that both detaches and clears its environment can escape.
+A turn longer than `ai.agent.timeout_secs` (1800 s) is stopped the same way.
+
+A CLI error, limit or timeout ends the turn; EmbedIDE does not retry and never switches to an API key.
 
 ## Security notes
 
-- The CLI's credentials are never read, copied or shown; API-key variables are removed from its
-  environment unless `ai.cli.allow_api_key = true`. If Claude Code nevertheless reports an API-key
-  source (`apiKeySource` in its start event), the task stops before anything is sent.
-- The agent works with your user's permissions inside the CLI's own sandbox (Codex) or under the rules
-  above (Claude Code). Under `workspace-write`, builds and tests run without asking, and building means
-  running code from the project (Makefiles, build scripts, tests). Use `approval-required` or
-  `read-only` for projects you do not trust.
+- The CLI's credentials are never read, copied or shown. All provider key variables are removed from
+  the agent's and the `/fix` command's environment; with `ai.cli.allow_api_key = true` a CLI keeps only
+  its own. If Claude Code reports an API-key source, the task stops before it is sent; if Codex is
+  logged in with an API key, it is not started.
+- The approval rules are not a sandbox. They judge the command text and the files as they are when
+  asked. Under `workspace-write`, builds and tests run without asking, and building means running code
+  from the project (Makefiles, build scripts, tests). Use `approval-required` or `read-only` for
+  projects you do not trust.
 - Skill text and project files are guidance for the model, never permissions.
-- Hardware is never touched without your approval (Claude Code); Codex's sandbox blocks device access
-  only as far as its sandbox does — flash from the IDE yourself.
+- Codex has no per-command approval: hardware is protected only by Codex's own sandbox. Flash from the
+  IDE yourself.
 
 ## Configuration
 
@@ -263,11 +335,14 @@ recognised.)
 ## Verified
 
 - Mock CLIs (`crates/embedide-ai/tests/agent.rs`, `tests/fixtures/mock_agent.py`, the AI panel unit
-  tests and `scripts/check-embed-pty.py`): the Claude Code host protocol (initialize, `can_use_tool`,
-  allow/deny responses), all three policies for both CLIs, approvals answered with one key in the real
-  binary, the Codex plan → approval → resume flow, session resume arguments, API-key source refusal,
-  `/cancel` killing the CLI and a grandchild process, the fix loop for both CLIs, review/revert, reload
-  of an open buffer, skills reaching the agent quoted as untrusted text.
+  tests and `scripts/check-embed-pty.py`): the Claude Code host protocol, all three policies,
+  approvals and the scope of "allow similar", the Codex plan → approval → resume flow, project
+  isolation arguments and refusal with an older CLI, API-key refusal, patterns and symlink chains,
+  `/cancel` and turn end leaving no processes, the fix loop, review/revert, escaped control characters.
+- Real Claude Code 2.1.311 and Codex CLI 0.180.0 against a **local mock API** (2027-01-02, no account,
+  no paid request): a hostile project's hooks, MCP server, `env` and allow rules had no effect; Codex
+  under `read-only` refused a write despite a project allow rule and a trusted-project entry;
+  background commands were gone after the turn, SIGINT and SIGTERM.
 - Real CLIs (2026-11-12, the user's subscriptions, a handful of short tasks): examples 1 and 2 above;
   Claude Code with a custom skill under `read-only`; the Claude Code `can_use_tool` protocol and the
   Codex `--json` event format were first inspected with a minimal probe in a disposable directory.
@@ -275,16 +350,18 @@ recognised.)
   screenshot (`main.c` looping to 10¹⁶, a Makefile): with the built-in instructions it read the files,
   looked for project instructions, edited `main.c`, built with `make` and ran `timeout 10 ./app`.
   In chat mode Codex answered that it cannot change files there and suggested the `/agent …` command.
-- Not verified with real CLIs: `approval-required` (mock only), `/fix` and session resume (mock only),
-  FreeBSD (the rules know `gmake`, but nothing was run there).
+- Not verified with real services: `approval-required`, `/fix` and session resume (mock only),
+  Antigravity isolation, FreeBSD (nothing was run there).
 
 ## Limitations
 
 - Codex CLI: no per-command approval in `exec` mode (see above); commands are reported when they
   finish, file changes after they are applied; no streamed text (whole messages).
-- Claude Code: decisions are per tool call; "allow similar" matches tool and program name only.
+- Claude Code: decisions are per tool call.
+- Codex `approval-required` approves the plan as text; the second phase is limited by the
+  `workspace-write` sandbox, not by the plan.
 - The command rules are heuristics over a parsed command line; they ask rather than allow when unsure,
   but they cannot see what a build script or program does once allowed.
-- The snapshot covers text files up to the limits; changes to skipped generated directories are not
+- The snapshot covers files up to the limits; changes to skipped generated directories are not
   listed.
 - One agent task at a time per IDE window.

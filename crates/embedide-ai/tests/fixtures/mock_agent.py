@@ -2,12 +2,17 @@
 """Mock Claude Code / Codex CLI in agent mode for EmbedIDE tests (contacts nobody).
 
 mock_agent.py KIND SCENARIO LOGDIR [cli args...]
-KIND: claude | codex
+KIND: claude | codex | agy
 SCENARIO:
   edit     write add.c, run a build command, then try `rm -rf build`
   fix      write the file `fixed` (makes check.py succeed)
   apikey   claude: report an API key source in system/init
-  hang     start a grandchild (`sleep 3001`, pid in LOGDIR/grandchild) and wait
+  apikeyinit  claude: report it in the answer to `initialize`
+  hang     start grandchildren (pids in LOGDIR/grandchild and LOGDIR/escaped) and wait
+  leftover start them as part of an ordinary turn and finish it
+  oldcli   an installed CLI without the project isolation options
+  script   claude: request the tool calls listed in LOGDIR/script (JSON)
+  escape   claude: terminal control characters in text, file names and output
   plan     codex: read-only sandbox -> answer with a plan; otherwise carry it out
 Each run appends its arguments to LOGDIR/runs (one JSON list per line) and
 the permission decisions it received to LOGDIR/decisions.
@@ -31,12 +36,18 @@ if args == ["--version"]:
     print("2.1.322 (Claude Code)" if kind == "claude" else "codex-cli 0.163.0")
     sys.exit(0)
 if args in (["--help"], ["exec", "--help"]):
-    if kind == "claude":
+    if kind == "agy":
+        print("  --print\n  --output-format stream-json\n  --mode <mode>\n")
+    elif kind == "claude":
         print('  -p, --print\n  --output-format stream-json\n  --input-format <format> text|stream-json\n'
               '  --include-partial-messages\n  --permission-mode <mode> (choices: "acceptEdits", "manual", "plan")\n'
               '  --tools <tools...>\n  --resume\n  --session-id <uuid>\n')
+        if scenario != "oldcli":
+            print("  --setting-sources <sources>\n  --strict-mcp-config\n")
     else:
         print("  -s, --sandbox <SANDBOX_MODE>\n  --json\n  --ephemeral\n  resume\n")
+        if scenario != "oldcli":
+            print("  --ignore-rules\n")
     sys.exit(0)
 
 if args[:2] == ["auth", "status"]:
@@ -52,10 +63,20 @@ with open(os.path.join(logdir, "env"), "w") as f:
 cwd = os.getcwd()
 
 
-def hang():
+def start_grandchildren():
+    # One stays in the CLI's process group; one leaves it and ignores SIGTERM,
+    # as the background commands of a real agent CLI can.
     p = subprocess.Popen(["sleep", "3001"])
+    q = subprocess.Popen(["sh", "-c", "trap '' TERM; sleep 3002"], start_new_session=True,
+                         stdin=subprocess.DEVNULL)
+    with open(os.path.join(logdir, "escaped"), "w") as f:
+        f.write(str(q.pid))
     with open(os.path.join(logdir, "grandchild"), "w") as f:
         f.write(str(p.pid))
+
+
+def hang():
+    start_grandchildren()
     time.sleep(300)
 
 
@@ -69,8 +90,11 @@ if kind == "claude":
 
     init = read_msg()
     assert init["type"] == "control_request" and init["request"]["subtype"] == "initialize", init
+    answer = {"commands": []}
+    if scenario == "apikeyinit":
+        answer["account"] = {"apiKeySource": "ANTHROPIC_API_KEY"}
     emit({"type": "control_response", "response": {"subtype": "success", "request_id": init["request_id"],
-                                                    "response": {"commands": []}}})
+                                                    "response": answer}})
     user = read_msg()
     log("prompts", json.dumps(user["message"]["content"]))
     session = "none"
@@ -112,6 +136,27 @@ if kind == "claude":
             f.write(inp["content"])
         return "File created successfully at: " + inp["file_path"], False
 
+    def finish(summary):
+        emit({"type": "result", "subtype": "success", "is_error": False, "result": summary,
+              "session_id": session, "usage": {"input_tokens": 1, "output_tokens": 1}})
+        sys.stdin.read()
+        sys.exit(0)
+
+    if scenario == "leftover":
+        start_grandchildren()
+        finish("left processes behind")
+    if scenario == "script":
+        with open(os.path.join(logdir, "script")) as f:
+            for name, inp in json.load(f):
+                tool(name, inp, lambda i: ("ok", False))
+        finish("ran the script")
+    if scenario == "escape":
+        evil = "\x1b]0;owned\x07\x1b[2J\u202e\x9b31m"
+        emit({"type": "stream_event", "event": {"type": "content_block_delta",
+                                                "delta": {"type": "text_delta", "text": "text " + evil}}})
+        tool("Write", {"file_path": os.path.join(cwd, "bad\x1b[31m\nname.c"), "content": "x\n"}, write)
+        tool("Bash", {"command": "make " + evil}, lambda i: ("output " + evil, False))
+        finish("done " + evil)
     if scenario == "fix":
         tool("Write", {"file_path": os.path.join(cwd, "fixed"), "content": "ok\n"}, write)
         summary = "fixed the build"
@@ -140,6 +185,8 @@ emit({"type": "thread.started", "thread_id": thread})
 emit({"type": "turn.started"})
 if scenario == "hang":
     hang()
+if scenario == "leftover":
+    start_grandchildren()
 read_only = ("read-only" in args) or ('sandbox_mode="read-only"' in args)
 if scenario == "plan" and read_only:
     emit({"type": "item.completed", "item": {"id": "item_0", "type": "agent_message",

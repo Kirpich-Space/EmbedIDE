@@ -14,9 +14,9 @@ the same keys inside the IDE and `Ctrl+K` opens the command palette with every c
 | `Ctrl+]` (`F6`) | move focus on, from any panel including the shell; in a legacy terminal it arrives as Ctrl+5 and is handled the same |
 | `F2` | show / hide the explorer |
 | `F3` | problems (diagnostics, search results); `Enter` jumps to the location |
-| `F4` / `Shift+F4` | cycle the bottom panels forward / backward (Problems, Build Output, Terminal, Tasks, Serial, Debug, Tools, Settings, Help) |
+| `F4` / `Shift+F4` | open the collapsed bottom drawer; when open, cycle panels forward / backward (Problems, Build, Tasks, Serial, Debug, Term, Tools, Settings, Help) |
 | `F6` | cycle focus across visible panels: editor → explorer → bottom panel → AI → editor |
-| `Esc` | leave a panel and return to the editor |
+| `Esc` | leave a panel and return to the editor; an idle bottom drawer collapses |
 
 ## Global
 
@@ -62,7 +62,7 @@ Pasted text is inserted literally; it is never run as commands.
 | Command | Action |
 |---|---|
 | `:w`, `:w <file>`, `:saveas <file>` | save (to a new file; an existing file is never overwritten by `:w <file>`) |
-| `:q`, `:q!`, `:wq` | close, close without saving, save and close |
+| `:q`, `:q!`, `:wq` | close, close without saving, save and close (if other documents have unsaved changes, the IDE asks before quitting) |
 | `:<n>` | go to line *n* |
 | `:e <path>` | open a file (`:e` alone opens a prompt) |
 | `:label [name]` | go to an assembly label |
@@ -82,7 +82,7 @@ Pasted text is inserted literally; it is never run as commands.
 
 | Where | Keys |
 |---|---|
-| Explorer | `j`/`k` move, `Enter`/`Right` open or expand, `Left` collapse, `n` new file, `N` new directory, `R` rename, `d`/`Delete` delete, `.` toggle dotfiles, `r` refresh, `Esc` editor |
+| Explorer | `j`/`k` move, `Enter`/`Right` open or expand, `Left` collapse, `n` new file, `N` new directory, `R` rename, `d`/`Delete` delete, `.` toggle dotfiles, `r` refresh, `Esc` editor; dot files are hidden until `.` |
 | Output panels | `j`/`k` scroll, `PgUp`/`PgDn`, `End` follow, `/` filter, `Tab` next panel |
 | Terminal | everything goes to the shell; `Shift+PgUp`/`PgDn`/`Home`/`End` scroll history |
 | Binary view | HEX: arrows / `h j k l` move, `g` goto offset, `/` + `n` search, `+`/`-` bytes per row, `i` edit mode (hex digits replace bytes), `u` / `Ctrl+R` undo / redo, `w` save (asks first), `q` close; `Tab`, `x`, `e`, `d` switch HEX / ELF / disassembly — see [binary files](tui.md#binary-files-hex-elf-and-disassembly) |

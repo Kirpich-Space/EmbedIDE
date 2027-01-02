@@ -163,6 +163,14 @@ impl Assistant {
         self.attention.take()
     }
 
+    /// Whether the pending request offers "allow similar".
+    pub(super) fn approval_scoped(&self) -> bool {
+        self.run
+            .as_ref()
+            .and_then(|r| r.pending.as_ref())
+            .is_some_and(|a| a.similar.is_some())
+    }
+
     /// Answer the pending approval.
     pub fn answer(&mut self, decision: Decision) {
         let Some(run) = &mut self.run else { return };
@@ -175,10 +183,12 @@ impl Assistant {
             Decision::Allow => self.note(Kind::Info, format!("Allowed: {what}")),
             Decision::AllowSimilar => self.note(
                 Kind::Info,
-                format!(
-                    "Allowed (and similar {} requests for this session): {what}",
-                    req.tool
-                ),
+                match &req.similar {
+                    Some(scope) => {
+                        format!("Allowed: {what}\nRemembered for this session: {scope}")
+                    }
+                    None => format!("Allowed once (this kind of request is always asked): {what}"),
+                },
             ),
             Decision::Deny(_) => self.note(Kind::Info, format!("Denied: {what}")),
             Decision::Cancel => self.note(Kind::Info, "Stopping the agent…"),
@@ -252,7 +262,7 @@ impl Assistant {
             self.note(
                 Kind::Error,
                 if self.approval_pending() {
-                    "The agent waits for your answer: y allow · a allow similar · n deny · /cancel"
+                    "The agent waits for your answer: y allow · n deny · /cancel"
                 } else {
                     "The agent is working; wait for it or /cancel"
                 },
@@ -613,12 +623,14 @@ impl Assistant {
             Event::Text(t) => {
                 let slot = self.run.as_ref().and_then(|r| r.text_slot);
                 match slot.and_then(|i| self.transcript.get_mut(i)) {
-                    Some((Kind::Assistant, text)) => text.push_str(&t),
+                    Some((Kind::Assistant, text)) => append_bounded(text, &t),
                     _ => {
                         if t.trim().is_empty() {
                             return;
                         }
-                        self.note(Kind::Assistant, t.trim_start().to_string());
+                        let mut first = String::new();
+                        append_bounded(&mut first, t.trim_start());
+                        self.note(Kind::Assistant, first);
                         let i = self.transcript.len() - 1;
                         if let Some(run) = &mut self.run {
                             run.text_slot = Some(i);
@@ -709,8 +721,15 @@ impl Assistant {
                 a.reason, a.summary
             ),
             _ => format!(
-                "Approval needed: {}\nwhy: {}\ny allow once · a allow similar {} requests · n deny · /cancel stop",
-                a.summary, a.reason, a.tool
+                "Approval needed: {}\nwhy: {}\n{}",
+                a.summary,
+                a.reason,
+                match &a.similar {
+                    Some(scope) => format!(
+                        "y allow once · a allow similar · n deny · /cancel stop\na remembers for this session: {scope}"
+                    ),
+                    None => "y allow once · n deny · /cancel stop (asked every time)".into(),
+                }
             ),
         };
         self.note(Kind::Approval, text);
@@ -834,7 +853,7 @@ impl Assistant {
             for c in r.changes.iter().take(20) {
                 self.note(
                     Kind::Changed,
-                    format!("{} ({})", c.path.display(), c.kind.label()),
+                    format!("{} ({})", file_name(&c.path), c.kind.label()),
                 );
                 self.changed.push(started_root.join(&c.path));
             }
@@ -864,7 +883,10 @@ impl Assistant {
                 "finished with problems"
             }
         ));
-        self.review = review;
+        // A turn that changed nothing must not discard the review of the one before.
+        if review.as_ref().is_some_and(|r| !r.changes.is_empty()) || self.review.is_none() {
+            self.review = review;
+        }
     }
 
     fn list_changes(&mut self) {
@@ -875,7 +897,7 @@ impl Assistant {
                 .map(|c| {
                     format!(
                         "{} ({}){}",
-                        c.path.display(),
+                        file_name(&c.path),
                         c.kind.label(),
                         if c.revertible {
                             ""
@@ -956,7 +978,7 @@ impl Assistant {
                         Kind::Info,
                         format!(
                             "Reverted {} ({})",
-                            c.path.display(),
+                            file_name(&c.path),
                             match c.kind {
                                 ChangeKind::Added => "removed",
                                 _ => "restored",
@@ -1104,6 +1126,31 @@ impl Assistant {
             }
         }
     }
+}
+
+/// One streamed message, at most.
+const MAX_STREAMED: usize = 200 * 1024;
+
+/// Append streamed text to `message` until it reaches [`MAX_STREAMED`].
+fn append_bounded(message: &mut String, more: &str) {
+    if message.len() >= MAX_STREAMED {
+        return;
+    }
+    message.push_str(more);
+    if message.len() >= MAX_STREAMED {
+        let mut end = MAX_STREAMED;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+        // Long enough that nothing more is appended.
+        message.push_str("\n… (the rest of this message is not shown)");
+    }
+}
+
+/// A file name on one line, whatever it contains.
+fn file_name(path: &Path) -> String {
+    path.display().to_string().replace('\n', "\\n")
 }
 
 #[cfg(test)]

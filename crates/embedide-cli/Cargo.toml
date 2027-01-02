@@ -20,7 +20,8 @@ embedide-ai.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true
-ctrlc = "3.4"
+# "termination": SIGTERM and SIGHUP also stop a running agent and its processes.
+ctrlc = { version = "3.4", features = ["termination"] }
 
 [lints]
 workspace = true

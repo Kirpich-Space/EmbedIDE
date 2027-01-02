@@ -473,6 +473,9 @@ pub fn terminal(path: &Path, profile: &str, out: &Out) -> CliResult<(Value, u8)>
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(m) = Manifest::load(&root).map_err(|e| fail(e.0))? {
+        for name in m.ignored_env() {
+            eprintln!("warning: {name} is ignored; set it in your shell");
+        }
         env.extend(m.env.clone());
         let user = user()?;
         let tools = registry(&user, false);

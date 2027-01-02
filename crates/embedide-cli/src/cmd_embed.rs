@@ -411,6 +411,9 @@ pub fn run_task_cmd(cmd: TaskCmd, out: &Out) -> CliResult<(Value, u8)> {
             let m = Manifest::load(&root)
                 .map_err(|e| fail(e.0))?
                 .ok_or_else(|| fail(format!("No embedide.toml in {}", root.display())))?;
+            for name in m.ignored_env() {
+                out.err(&format!("warning: {name} is ignored; set it in your shell"));
+            }
             let user = UserConfig::load().unwrap_or_default();
             let cancel = Cancel::default();
             let report = run_task(

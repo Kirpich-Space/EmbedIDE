@@ -49,7 +49,7 @@ An **alpha**: usable for real work in the terminal on Linux and FreeBSD, with ro
 
 | Status | What |
 |---|---|
-| **Works** (automated tests + real tools on Linux x86_64) | Terminal IDE `embed`: editor with Vim modes, tabs, FreeBSD-TTY-friendly explorer tree, overhauled syntax highlighting (red reserved for errors only), upgraded workspace/language/LSP completion, portable `Makefile` generator (`:makefile`, `embed project makefile`), search, integrated terminal (PTY), build output and PROBLEMS with jump-to-source; native builds of C, C++, Rust (Cargo), Fortran 2008/2018 (modules + `-cpp`), R (`Rscript` syntax check) and C + GNU assembly with GCC/gfortran; ELF inspector, HEX viewer/editor, built-in x86/x86-64 disassembler (`objdump` fallback for other architectures); AI panel with Claude Code, Codex and Antigravity (`agy`) CLI backends; skills; background toolchain auto-install on IDE open; Carbon/Bone themes |
+| **Works** (automated tests + real tools on Linux x86_64) | Terminal IDE `embed`: editor with Vim modes, tabs, FreeBSD-TTY-friendly explorer tree, overhauled syntax highlighting (red reserved for errors only), upgraded workspace/language/LSP completion, portable `Makefile` generator (`:makefile`, `embed project makefile`), search, integrated terminal (PTY), build output and PROBLEMS with jump-to-source; native builds of C, C++, Rust (Cargo), Fortran 2008/2018 (modules + `-cpp`), R (`Rscript` syntax check) and C + GNU assembly with GCC/gfortran; ELF inspector, HEX viewer/editor, built-in x86/x86-64 disassembler (`objdump` fallback for other architectures); AI panel with Claude Code, Codex and Antigravity (`agy`) CLI backends; skills; background toolchain auto-install on IDE open; `obsidian-amber`, light and mono themes |
 | **Experimental** (implemented, verified only with mocks or not at all) | API providers Anthropic/OpenAI/Moonshot/xAI (mock server); Zig builds; cross builds for Cortex-M (`c-cortex-m`, needs `arm-none-eabi-gcc`); serial bridge, OpenOCD/probe-rs/GDB services (no hardware); LSP completion (`clangd`, `rust-analyzer`, `zls`, `fortls`, R `languageserver`); Linux musl |
 | **Planned** | Native Rust GUI (not started — the TUI is the interface of this release); DWARF source mapping in the binary view; warm completion sessions |
 
@@ -60,12 +60,12 @@ Hardware is never touched automatically: flashing and debugging need an explicit
 `embed` opens a full-screen, keyboard-driven IDE in your terminal:
 
 ```
-┌ EmbedIDE 0.3.0 | build status | project | target | profile ──────────────────────────────────────┐
-│ EXPLORER (C-A-1) │ editor tabs, Vim modes, syntax highlighting           │ AI (C-A-2)    │
-│                  │                                                        │ chat, context │
-│                  │                                                        │ edits, review │
-├ TERMINAL (C-A-3) — your shell in a real PTY │ BUILD OUTPUT │ PROBLEMS │ … (F4) ──────────┤
-└ NORMAL | src/main.c | c | gcc | Ln 12, Col 5 | message ─────────────────────────────────┘
+ ~/my-project      │ main.c ● ×                          EmbedIDE 0.3.0 │ AI · provider · state
+ ▾ src             │   1  int main(void) {                              │
+     main.c        │   2      return 0;                                 │ chat, agent, review
+   Makefile        │   3  }                                             │ › input line
+   Problems  Build  Tasks  Serial  Debug  Term  Tools  Settings  Help                    F4 open
+ NORMAL  src/main.c ●  c · LF · 4sp                      host · debug  ● clangd  Ln 2, Col 5  UTF-8
 ```
 
 ```sh

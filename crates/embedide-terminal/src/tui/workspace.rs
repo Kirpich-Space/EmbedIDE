@@ -1,5 +1,6 @@
 //! Project workspace adapter. Services and document mutations remain outside widgets.
 use super::binview;
+use super::chrome;
 use super::livecheck;
 use super::popup::{self, Popup};
 use super::{
@@ -9,7 +10,7 @@ use super::{
     normalize_key,
     screen::{Screen, Theme},
     term::{self, TerminalPane},
-    theme::{Paint, Role, Surface},
+    theme::{parse_hex, Look, Paint, Role, Surface},
     TuiEditor,
 };
 use crate::FrontendError;
@@ -34,7 +35,6 @@ use embedide_core::{
 use embedide_editor::completion::{self, Candidate};
 use embedide_editor::indent::IndentStyle;
 use embedide_editor::{
-    syntax::Highlight,
     vim::{IdeAction, Keymap, Mode, SelectionKind},
     Editor,
 };
@@ -317,15 +317,15 @@ impl Panel {
     }
     fn short_name(self) -> &'static str {
         match self {
-            Self::Problems => "PROBLEMS",
-            Self::Build => "BUILD",
-            Self::Tasks => "TASKS",
-            Self::Serial => "SERIAL",
-            Self::Debug => "DEBUG",
-            Self::Tools => "TOOLS",
-            Self::Settings => "SETTINGS",
-            Self::Help => "HELP",
-            Self::Terminal => "TERM",
+            Self::Problems => "Problems",
+            Self::Build => "Build",
+            Self::Tasks => "Tasks",
+            Self::Serial => "Serial",
+            Self::Debug => "Debug",
+            Self::Tools => "Tools",
+            Self::Settings => "Settings",
+            Self::Help => "Help",
+            Self::Terminal => "Term",
         }
     }
     const ALL: [Self; 9] = [
@@ -475,6 +475,12 @@ pub struct Workspace {
     search_rx: Option<Receiver<Vec<Diagnostic>>>,
     /// Show hidden dotfiles in Explorer.
     show_hidden: bool,
+    /// The bottom drawer was opened (a build, errors, the terminal, a panel
+    /// command); otherwise it is a one-row tab strip until focused.
+    drawer_open: bool,
+    /// Draw chrome with ASCII only.
+    ascii: bool,
+    status_news: StatusNews,
     /// Incremental lexical project index (symbols for fallback nav & autocomplete).
     project_index: core::index::ProjectIndex,
     /// Recursive workspace file cache for `Ctrl+P` (capped at 5000 entries).
@@ -788,6 +794,48 @@ impl InstallState {
     }
 }
 
+/// Which of the two message sources changed last. It leads the status line
+/// until the cursor moves, then the diagnostic under the cursor does.
+#[derive(Default)]
+struct StatusNews {
+    notice: String,
+    session: String,
+    cursor: (usize, usize, usize),
+    fresh: Option<News>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum News {
+    Notice,
+    Session,
+}
+
+impl StatusNews {
+    fn observe(&mut self, notice: &str, session: &str, cursor: (usize, usize, usize)) {
+        let changed = if notice != self.notice {
+            Some(News::Notice)
+        } else if session != self.session {
+            Some(News::Session)
+        } else {
+            None
+        };
+        if changed.is_some() {
+            self.fresh = changed;
+        } else if cursor != self.cursor {
+            self.fresh = None;
+        }
+        notice.clone_into(&mut self.notice);
+        session.clone_into(&mut self.session);
+        self.cursor = cursor;
+    }
+}
+
+fn is_dotfile(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with('.'))
+}
+
 fn service_error(error: impl std::fmt::Display) -> FrontendError {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string()).into()
 }
@@ -798,11 +846,13 @@ impl Workspace {
         if !root.is_dir() {
             return Err(service_error("Workspace must be a directory"));
         }
-        let config = NativeConfig::load(&root).map_err(service_error)?;
+        let (config, ignored) = NativeConfig::load_reporting(&root).map_err(service_error)?;
         let mouse = config.mouse;
         let tree = explorer::read_directory(&root, &root)
             .map_err(service_error)?
             .into_iter()
+            // `[ui] show_hidden` is applied by the refresh below once loaded.
+            .filter(|entry| !is_dotfile(&entry.path))
             .map(|entry| TreeRow {
                 entry,
                 depth: 0,
@@ -823,6 +873,8 @@ impl Workspace {
         let (user, manifest, mut config_notes) = load_configs(&root);
         let mut config = config;
         apply_manifest_debug(&mut config.debug, manifest.as_ref());
+        config_notes.extend(apply_user_native(&mut config, &user));
+        config_notes.extend(apply_user_ui(&mut config, &user));
         let mut merged_keys = user.keys.clone();
         merged_keys.extend(config.keys.clone());
         config_notes.extend(unknown_key_commands_map(&merged_keys));
@@ -871,7 +923,10 @@ impl Workspace {
             ],
             search_results: Vec::new(),
             search_rx: None,
-            show_hidden: false,
+            show_hidden: user.ui.show_hidden,
+            drawer_open: false,
+            status_news: StatusNews::default(),
+            ascii: chrome::ascii_only(user.ui.glyphs.as_deref(), |name| std::env::var(name).ok()),
             project_index,
             workspace_files,
             editor_drag_anchor: None,
@@ -933,10 +988,19 @@ impl Workspace {
         };
         workspace.documents[0] = workspace.new_document(Editor::new(String::new()));
         workspace.select_compilers();
+        if workspace.show_hidden {
+            let _ = workspace.refresh();
+        }
         if let Some(note) = workspace.config_notes.first() {
             workspace.notification = format!("Error: {note} (see :settings)");
         } else {
             workspace.start_startup_toolchain_check(false);
+        }
+        if let Some(note) = ignored_settings_note(&ignored) {
+            if workspace.config_notes.is_empty() {
+                workspace.notification.clone_from(&note);
+            }
+            workspace.config_notes.push(note);
         }
         Ok(workspace)
     }
@@ -1015,7 +1079,7 @@ impl Workspace {
         self.install_state = Some(state);
         // Surface the live progress panel without stealing focus from the editor or explorer.
         self.panel = Panel::Tools;
-        self.panel_visible = true;
+        self.open_drawer();
         thread::spawn(move || {
             let mut installed = Vec::new();
             for (idx, (name, spec)) in todo.into_iter().enumerate() {
@@ -1187,7 +1251,7 @@ impl Workspace {
                 } else {
                     self.ensure_terminal()?;
                     self.panel = Panel::Terminal;
-                    self.panel_visible = true;
+                    self.open_drawer();
                     self.focus = Focus::Terminal;
                 }
             }
@@ -1877,12 +1941,7 @@ impl Workspace {
             tree: &mut Vec<TreeRow>,
         ) -> core::Result<()> {
             for entry in explorer::read_directory(root, dir)? {
-                let is_hidden = entry
-                    .path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with('.'));
-                if is_hidden && !show_hidden {
+                if is_dotfile(&entry.path) && !show_hidden {
                     continue;
                 }
                 let open = entry.directory && !entry.symlink && expanded.contains(&entry.path);
@@ -1950,8 +2009,9 @@ impl Workspace {
             self.tree.drain(self.selected + 1..end);
             self.tree[self.selected].expanded = false;
         } else {
-            let entries =
+            let mut entries =
                 explorer::read_directory(&self.root, &row.entry.path).map_err(service_error)?;
+            entries.retain(|entry| self.show_hidden || !is_dotfile(&entry.path));
             if self.tree.len() + entries.len() > 20000 {
                 return Err(service_error(
                     "Explorer has 20000 visible rows; collapse directories first",
@@ -1976,9 +2036,21 @@ impl Workspace {
             kind,
         });
     }
+    /// Nothing runs that would print into the drawer.
+    fn drawer_idle(&self) -> bool {
+        self.operation.is_none()
+            && self.serial.is_none()
+            && self.debug.is_none()
+            && self.startup_installer.is_none()
+            && self.installer.is_none()
+    }
+    fn open_drawer(&mut self) {
+        self.panel_visible = true;
+        self.drawer_open = true;
+    }
     fn show_panel(&mut self, panel: Panel) {
         self.panel = panel;
-        self.panel_visible = true;
+        self.open_drawer();
         self.focus = Focus::Panel;
         self.panel_scroll = 0;
     }
@@ -2379,7 +2451,7 @@ impl Workspace {
             }
             "prev_panel" => {
                 self.panel = self.panel.prev();
-                self.panel_visible = true;
+                self.open_drawer();
                 if self.panel == Panel::Terminal {
                     self.ensure_terminal()?;
                     self.focus = Focus::Terminal;
@@ -2502,9 +2574,15 @@ impl Workspace {
             ),
             "problems" => self.show_panel(Panel::Problems),
             "toggle_panel" => {
-                self.panel_visible = !self.panel_visible;
-                if !self.panel_visible {
-                    self.focus = Focus::Editor;
+                let open = self.panel_visible
+                    && (self.drawer_open || matches!(self.focus, Focus::Panel | Focus::Terminal));
+                if open {
+                    self.drawer_open = false;
+                    if matches!(self.focus, Focus::Panel | Focus::Terminal) {
+                        self.focus = Focus::Editor;
+                    }
+                } else {
+                    self.open_drawer();
                 }
             }
             "explorer" => {
@@ -2819,10 +2897,18 @@ impl Workspace {
             "break_delete" => self.input("Remove breakpoint: numeric ID", InputKind::BreakDelete),
             "settings" => self.show_panel(Panel::Settings),
             "reload" => {
-                self.config = NativeConfig::load(&self.root).map_err(service_error)?;
+                let (config, ignored) =
+                    NativeConfig::load_reporting(&self.root).map_err(service_error)?;
+                self.config = config;
                 self.mouse = self.config.mouse;
-                let (user, manifest, notes) = load_configs(&self.root);
+                let (user, manifest, mut notes) = load_configs(&self.root);
                 apply_manifest_debug(&mut self.config.debug, manifest.as_ref());
+                notes.extend(apply_user_native(&mut self.config, &user));
+                notes.extend(apply_user_ui(&mut self.config, &user));
+                self.show_hidden = user.ui.show_hidden;
+                self.ascii =
+                    chrome::ascii_only(user.ui.glyphs.as_deref(), |name| std::env::var(name).ok());
+                notes.extend(ignored_settings_note(&ignored));
                 self.merged_keys = user.keys.clone();
                 self.merged_keys.extend(self.config.keys.clone());
                 self.assistant = Assistant::new(user.ai.clone());
@@ -2874,11 +2960,12 @@ impl Workspace {
             }
             "theme" => {
                 self.config.theme = match self.config.theme.as_str() {
-                    "dark" => "light",
+                    "dark" | "obsidian-amber" => "light",
                     "light" => "mono",
-                    _ => "dark",
+                    _ => "obsidian-amber",
                 }
-                .into()
+                .into();
+                self.notification = format!("Theme: {}", self.config.theme);
             }
             "help" => self.show_panel(Panel::Help),
             "close" if self.viewing_binary() => self.close_binary(),
@@ -3606,7 +3693,7 @@ impl Workspace {
             for (area, panel) in &hits.panel_tabs {
                 if area.contains(x, y) {
                     self.panel = *panel;
-                    self.panel_visible = true;
+                    self.open_drawer();
                     self.panel_scroll = 0;
                     if *panel == Panel::Terminal {
                         self.ensure_terminal()?;
@@ -4472,7 +4559,8 @@ impl Workspace {
             match event {
                 lsp::Event::Ready => {
                     if self.notification.starts_with(&format!("Starting {name} ")) {
-                        self.notification = format!("{name} ready");
+                        // The status bar dot already says the server is up.
+                        self.notification.clear();
                         changed = true;
                     }
                     // Immediately sync the active document so live diagnostics arrive before completion.
@@ -4522,10 +4610,17 @@ impl Workspace {
                         .state()
                         .buffer()
                         .revision();
-                    if !ours || popup.request != Some(request) || popup.doc_rev != doc_rev {
-                        continue; // superseded, stale revision, or for a closed popup
+                    if !ours || popup.request != Some(request) {
+                        continue; // superseded, or for a closed popup
                     }
                     popup.request = None;
+                    if popup.doc_rev != doc_rev {
+                        // The user typed on while the server was answering: ask
+                        // again for the current text instead of waiting forever.
+                        self.request_completion(None);
+                        changed = true;
+                        continue;
+                    }
                     let state = self.documents[popup.doc].session.editor.state();
                     let mut candidates: Vec<Candidate> = items
                         .into_iter()
@@ -4717,7 +4812,7 @@ impl Workspace {
             Event::Resize(width, height) => {
                 self.size = (width, height);
                 if let Some(t) = &mut self.terminal {
-                    let panel_h = (usize::from(height.min(256)).saturating_sub(3) / 2)
+                    let panel_h = (usize::from(height.min(256)).saturating_sub(2) / 2)
                         .clamp(6, 24)
                         .saturating_sub(1)
                         .max(1);
@@ -4810,8 +4905,14 @@ impl Workspace {
                             self.focus = ring[(idx + 1) % ring.len()];
                         }
                         "panel" => {
-                            self.panel = self.panel.next();
-                            self.panel_visible = true;
+                            // The first press opens the collapsed drawer.
+                            if self.panel_visible
+                                && (self.drawer_open
+                                    || matches!(self.focus, Focus::Panel | Focus::Terminal))
+                            {
+                                self.panel = self.panel.next();
+                            }
+                            self.open_drawer();
                             if self.panel == Panel::Terminal {
                                 self.ensure_terminal()?;
                                 self.focus = Focus::Terminal;
@@ -4933,26 +5034,20 @@ impl Workspace {
                             })?;
                         }
                         if self.editor().state().is_closed() {
-                            if self.editor().state().is_modified() {
-                                // `:q!` force-quits the entire IDE immediately.
-                                self.closed = true;
+                            // `:q!` discards the current document only; unsaved work
+                            // anywhere else still needs a confirmation.
+                            let other_modified =
+                                self.documents.iter().enumerate().any(|(i, d)| {
+                                    i != self.active && d.editor().state().is_modified()
+                                }) || self.binary.as_ref().is_some_and(|b| b.file.is_modified());
+                            if other_modified {
+                                self.documents[self.active].session.editor.clear_closed();
+                                self.dialog = Some(Dialog::Confirm {
+                                    text: "Discard ALL unsaved documents and quit? y confirms; Esc cancels.".into(),
+                                    action: Confirm::Quit,
+                                });
                             } else {
-                                let other_modified =
-                                    self.documents.iter().enumerate().any(|(i, d)| {
-                                        i != self.active && d.editor().state().is_modified()
-                                    }) || self
-                                        .binary
-                                        .as_ref()
-                                        .is_some_and(|b| b.file.is_modified());
-                                if other_modified {
-                                    self.documents[self.active].session.editor.clear_closed();
-                                    self.dialog = Some(Dialog::Confirm {
-                                        text: "Discard ALL unsaved documents and quit? y confirms; Esc cancels.".into(),
-                                        action: Confirm::Quit,
-                                    });
-                                } else {
-                                    self.closed = true;
-                                }
+                                self.closed = true;
                             }
                         }
                     }
@@ -4991,7 +5086,12 @@ impl Workspace {
                         _ => {}
                     },
                     Focus::Panel => match key.code {
-                        KeyCode::Esc => self.focus = Focus::Editor,
+                        KeyCode::Esc => {
+                            self.focus = Focus::Editor;
+                            if self.drawer_idle() {
+                                self.drawer_open = false;
+                            }
+                        }
                         KeyCode::Tab => {
                             self.panel = self.panel.next();
                             self.panel_scroll = 0;
@@ -5730,24 +5830,16 @@ impl Workspace {
         let scrolled = self.terminal.as_ref().is_some_and(|t| t.scrolled() > 0);
         let header = if scrolled {
             let mut r = Row::default();
-            if focused {
-                r.push_surface(
-                    "▸ ",
-                    Surface::Raised,
-                    Some(Role::Accent.into()),
-                    true,
-                    false,
-                );
-            }
-            r.push_surface(" TERMINAL ", Surface::Brand, None, true, false);
+            let lead = if focused { "▸ Term" } else { " Term" };
+            r.push_surface(lead, Surface::Panel, Some(Role::Accent.into()), true, false);
             r.push_surface(
                 &popup::fit(
                     &format!(" · {title}"),
-                    width.saturating_sub(if focused { 12 } else { 10 }),
+                    width.saturating_sub(chrome::cells(lead)),
                 ),
-                Surface::Raised,
+                Surface::Panel,
                 Some(Role::Warning.into()),
-                true,
+                false,
                 false,
             );
             r
@@ -5770,6 +5862,8 @@ impl Workspace {
             }
             h
         };
+        let mut header = header;
+        chrome::asciify(&mut header, self.ascii);
         let mut rows = vec![header];
         rows.append(&mut body);
         rows.resize_with(height, Row::default);
@@ -5784,79 +5878,81 @@ impl Workspace {
     ) -> Row {
         self.hits.panel_tabs.clear();
         let mut row = Row::default();
-        let mut x = 0usize;
-        if focused {
-            row.push_surface(
-                "▸ ",
-                Surface::Raised,
-                Some(Role::Accent.into()),
-                true,
-                false,
-            );
-            x += 2;
-        }
-        let prob_count = self.all_problems().len();
+        let lead = if focused { "▸" } else { " " };
+        row.push_surface(lead, Surface::Panel, Some(Role::Accent.into()), true, false);
+        let mut x = 1usize;
+        let (errors, warnings) = self.problem_counts();
+        let count = self.all_problems().len();
         for p in Panel::ALL {
-            let label = if p == Panel::Problems && prob_count > 0 {
-                format!(" {}({prob_count}) ", p.short_name())
+            let name = p.short_name();
+            let badge = if p == Panel::Problems && count > 0 {
+                format!("({count})")
             } else {
-                format!(" {} ", p.short_name())
+                String::new()
             };
-            let w = UnicodeWidthStr::width(label.as_str());
+            let w = name.len() + badge.len() + 2;
             if x + w > width {
                 break;
             }
             let active = p == self.panel;
-            let (surf, style, bold) = if active {
-                (Surface::Brand, None, true)
-            } else {
-                (Surface::Raised, Some(Role::Muted.into()), false)
-            };
-            row.push_surface(&label, surf, style, bold, false);
+            let style = if active { Role::Accent } else { Role::Muted };
+            row.push_surface(" ", Surface::Panel, None, false, false);
+            row.push_surface(name, Surface::Panel, Some(style.into()), active, active);
+            if !badge.is_empty() {
+                let colour = if errors > 0 {
+                    Role::Error
+                } else if warnings > 0 {
+                    Role::Warning
+                } else {
+                    Role::Muted
+                };
+                row.push_surface(&badge, Surface::Panel, Some(colour.into()), false, false);
+            }
+            row.push_surface(" ", Surface::Panel, None, false, false);
             if let Some(area) = Area::new(x, screen_y, w, 1) {
                 self.hits.panel_tabs.push((area, p));
             }
             x += w;
         }
-        if !suffix.is_empty() && x < width {
-            let mut clipped = String::new();
-            let mut used = 0usize;
-            for ch in suffix.chars() {
-                if ch.is_control() {
-                    continue;
-                }
-                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                if x + used + cw > width {
-                    break;
-                }
-                used += cw;
-                clipped.push(ch);
-            }
-            if !clipped.is_empty() {
-                row.push_surface(
-                    &clipped,
-                    Surface::Raised,
-                    Some(Role::Muted.into()),
-                    false,
-                    false,
-                );
-                x += used;
-            }
-        }
+        let hint = chrome::clip(suffix, width.saturating_sub(x));
+        x += chrome::cells(&hint);
+        row.push_surface(
+            &hint,
+            Surface::Panel,
+            Some(Role::Muted.into()),
+            false,
+            false,
+        );
         if x < width {
-            row.push_surface(&" ".repeat(width - x), Surface::Raised, None, false, false);
+            row.push_surface(&" ".repeat(width - x), Surface::Panel, None, false, false);
         }
+        chrome::asciify(&mut row, self.ascii);
         row
+    }
+    /// Errors and warnings of the current problems list.
+    fn problem_counts(&self) -> (usize, usize) {
+        let problems = self.all_problems();
+        let count = |kind: &str| {
+            problems
+                .iter()
+                .filter(|d| d.severity.contains(kind))
+                .count()
+        };
+        (count("error"), count("warning"))
     }
     fn draw_panel(&mut self, width: usize, height: usize) -> Vec<Row> {
         if height == 0 {
             return Vec::new();
         }
         let header_y = usize::from(self.hits.bottom.map_or(0, |a| a.y));
+        if height == 1 {
+            // Collapsed: only the tab strip.
+            return vec![self.draw_panel_tabs(width, header_y, false, "   F4 open")];
+        }
         let suffix = if !self.output_filter.is_empty() {
-            format!(" | /{}", self.output_filter)
+            format!("  /{}", self.output_filter)
         } else {
-            " | F4/Tab · / filter".into()
+            "   F4/Tab · / filter · Esc close".into()
         };
         let mut rows =
             vec![self.draw_panel_tabs(width, header_y, self.focus == Focus::Panel, &suffix)];
@@ -5912,6 +6008,9 @@ impl Workspace {
                     );
                 }
             }
+            if self.panel == Panel::Help || self.panel == Panel::Settings {
+                chrome::asciify(&mut row, self.ascii);
+            }
             rows.push(row);
         }
         rows.resize_with(height, Row::default);
@@ -5922,36 +6021,39 @@ impl Workspace {
         if height == 0 {
             return rows;
         }
-        let root_name = self
-            .root
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(".");
-        let header = if self.focus == Focus::Explorer {
-            format!("▸ EXPLORER · {root_name}/")
+        let focused = self.focus == Focus::Explorer;
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        // Only a narrow terminal's full-screen explorer is wider than 40; it
+        // covers the tab row, so it carries the version instead.
+        let version = if width > 40 {
+            concat!("EmbedIDE ", env!("CARGO_PKG_VERSION"), " ")
         } else {
-            format!("EXPLORER · {root_name}/")
+            ""
         };
-        let mut hrow = Row::default();
-        let h_clipped = popup::fit(&header, width);
-        hrow.push_surface(
-            &h_clipped,
-            Surface::Raised,
-            if self.focus == Focus::Explorer {
-                Some(Role::Accent.into())
+        let room = width.saturating_sub(3 + version.len());
+        let path = chrome::short_path(&self.root, home.as_deref(), room);
+        let mut title = format!("{}{path}", if focused { "▸ " } else { "  " });
+        title = popup::fit(&title, width - version.len());
+        title.push_str(version);
+        let mut header = Row::default();
+        header.push_surface(
+            &title,
+            Surface::Default,
+            Some(if focused {
+                Role::Accent.into()
             } else {
-                Some(Role::Muted.into())
-            },
-            self.focus == Focus::Explorer,
+                Role::Muted.into()
+            }),
+            focused,
             false,
         );
-        rows.push(hrow);
-        let footer_hint = self.focus == Focus::Explorer && height >= 4;
+        rows.push(header);
+        let footer_hint = focused && height >= 4;
         let count = height.saturating_sub(if footer_hint { 2 } else { 1 });
         if self.selected < self.tree_top {
             self.tree_top = self.selected;
         }
-        if self.selected >= self.tree_top + count {
+        if count > 0 && self.selected >= self.tree_top + count {
             self.tree_top = self.selected.saturating_sub(count.saturating_sub(1));
         }
         let active_path = if self.viewing_binary() {
@@ -5968,338 +6070,443 @@ impl Workspace {
         if let Some(b) = self.binary.as_ref().filter(|b| b.file.is_modified()) {
             modified_paths.insert(b.path());
         }
-        let has_sibling_after = |idx: usize, depth: usize| -> bool {
-            for next in &self.tree[idx + 1..] {
-                if next.depth < depth {
-                    return false;
-                }
-                if next.depth == depth {
-                    return true;
-                }
-            }
-            false
-        };
         for (i, node) in self.tree.iter().enumerate().skip(self.tree_top).take(count) {
-            let selected = i == self.selected;
-            let name = node
+            let selected = focused && i == self.selected;
+            let file_name = node
                 .entry
                 .path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy();
-            let depth = node.depth.min(16);
-            let mut prefix = String::new();
-            for d in 0..depth {
-                prefix.push_str(if has_sibling_after(i, d) {
-                    "│  "
-                } else {
-                    "   "
-                });
-            }
-            prefix.push_str(if has_sibling_after(i, depth) {
-                "├─ "
+            let hidden = node
+                .entry
+                .path
+                .strip_prefix(&self.root)
+                .unwrap_or(&node.entry.path)
+                .components()
+                .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
+            let is_active = active_path
+                .as_deref()
+                .is_some_and(|p| p == node.entry.path.as_path());
+            let is_modified = modified_paths.contains(node.entry.path.as_path());
+            let marker = if !node.entry.directory {
+                "  "
+            } else if node.expanded {
+                "▾ "
             } else {
-                "└─ "
-            });
+                "▸ "
+            };
+            let lead = format!(" {}{marker}", "  ".repeat(node.depth.min(16)));
+            let mut tail = String::new();
+            if node.entry.symlink {
+                tail.push_str(" →");
+            }
+            if is_modified {
+                tail.push_str(" ●");
+            }
+            let room = width
+                .saturating_sub(chrome::cells(&lead) + chrome::cells(&tail))
+                .max(1);
+            let name = chrome::clip_name(&file_name, room);
+            let name_role = if hidden {
+                Some(Role::Dotfile)
+            } else if is_active {
+                Some(Role::Accent)
+            } else if node.entry.directory {
+                Some(Role::Folder)
+            } else {
+                None
+            };
             let mut r = Row::default();
             let mut used = 0usize;
-            let mut push_clipped = |text: &str, style: Option<Paint>| {
-                if used >= width {
-                    return;
-                }
-                let mut out = String::new();
-                for ch in text.chars() {
-                    if ch.is_control() {
-                        continue;
-                    }
-                    let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                    if used + w > width {
-                        break;
-                    }
-                    used += w;
-                    out.push(ch);
-                }
-                if !out.is_empty() {
-                    r.push_styled(&out, selected, style);
-                }
+            let mut put = |text: &str, style: Option<Paint>, bold: bool| {
+                let text = popup::fit(text, chrome::cells(text).min(width - used));
+                used += chrome::cells(&text);
+                r.push_full(
+                    &text,
+                    selected,
+                    style,
+                    if selected {
+                        Surface::Selection
+                    } else {
+                        Surface::Default
+                    },
+                    bold,
+                    false,
+                    None,
+                );
             };
-            push_clipped(&prefix, Some(Role::Muted.into()));
-            if node.entry.directory {
-                let tag = if node.expanded { "[-] " } else { "[+] " };
-                push_clipped(tag, Some(Role::Ai.into()));
-                push_clipped(&format!("{name}/"), Some(Highlight::Type.into()));
-            } else {
-                let is_active = active_path
-                    .as_deref()
-                    .is_some_and(|p| p == node.entry.path.as_path());
-                let is_modified = modified_paths.contains(node.entry.path.as_path());
-                let style = if is_modified {
-                    Some(Role::Warning.into())
-                } else if is_active {
-                    Some(Highlight::Function.into())
-                } else {
-                    None
-                };
-                push_clipped(&name, style);
-                if is_active {
-                    push_clipped(" *", Some(Role::Accent.into()));
-                }
-                if is_modified {
-                    push_clipped(" [M]", Some(Role::Warning.into()));
-                }
-            }
+            put(&lead, Some(Role::Muted.into()), false);
+            put(&name, name_role.map(Paint::from), is_active);
             if node.entry.symlink {
-                push_clipped(" ->", Some(Role::Muted.into()));
+                put(" →", Some(Role::Muted.into()), false);
             }
-            if used < width {
-                r.push(&" ".repeat(width - used), selected);
+            if is_modified {
+                put(" ●", Some(Role::Warning.into()), false);
+            }
+            if selected {
+                put(&" ".repeat(width), None, false);
             }
             rows.push(r);
         }
         rows.resize_with(if footer_hint { height - 1 } else { height }, Row::default);
         if footer_hint {
             let mut frow = Row::default();
+            // Drop whole hints on a narrow panel, never cut one in half.
+            let hint = [
+                " n new  R rename  d del  . hidden",
+                " n new  R ren  d del  . hidden",
+                " n new  d del  . hidden",
+                " . hidden",
+            ]
+            .into_iter()
+            .find(|h| chrome::cells(h) < width)
+            .unwrap_or("");
             frow.push_surface(
-                &popup::fit("n/N new R ren d del .", width),
-                Surface::Panel,
+                &popup::fit(hint, width),
+                Surface::Default,
                 Some(Role::Muted.into()),
                 false,
                 false,
             );
             rows.push(frow);
         }
+        for row in &mut rows {
+            chrome::asciify(row, self.ascii);
+        }
         rows
     }
     fn lsp_status_badge(&self) -> (Role, String) {
+        let local = (Role::Muted, "local".to_string());
         let state = self.editor().state();
         let Some(language) = lsp_language(state.path()) else {
-            return (Role::Muted, "local".into());
+            return local;
         };
         let Some(server) = lsp::server_for(language, &self.config.completion) else {
-            return (Role::Muted, "local".into());
+            return local;
         };
         let key = server_key(&server);
         match self.lsp.get(&key) {
             Some(LspSlot::Running(client)) if client.is_ready() => {
-                (Role::Success, format!("LSP:{}", client.name()))
+                (Role::Success, format!("● {}", client.name()))
             }
-            Some(LspSlot::Running(client)) => (Role::Warning, format!("LSP:{}…", client.name())),
-            Some(LspSlot::Failed) => (Role::Muted, "local".into()),
-            None => (Role::Muted, "local".into()),
+            Some(LspSlot::Running(client)) => (Role::Warning, format!("● {}…", client.name())),
+            _ => local,
         }
     }
-    fn draw_status_bar(&self, width: usize) -> Row {
+    /// The one line under everything: mode, focus, file and language on the
+    /// left, the latest message, then build, target, language server and
+    /// position. In command mode it is the command line (returns the cursor
+    /// column).
+    fn draw_status_bar(&self, width: usize) -> (Row, Option<u16>) {
         let mut row = Row::default();
-        let mut used = 0usize;
-        let mut push_seg = |text: &str, surface: Surface, style: Option<Paint>, bold: bool| {
-            if used >= width || text.is_empty() {
-                return;
-            }
-            let mut out = String::new();
-            for ch in text.chars() {
-                if ch.is_control() {
-                    continue;
+        let state = self.editor().state();
+        if self.focus == Focus::Editor && !self.viewing_binary() {
+            if let Some(prompt) = self.editor().input().command_prompt() {
+                const BADGE: &str = " CMD ";
+                let badge = if width > 2 * BADGE.len() { BADGE } else { "" };
+                let text = format!(
+                    " {prompt}{}",
+                    self.editor().input().command_text().unwrap_or("")
+                );
+                let text = if badge.is_empty() {
+                    &text[1..]
+                } else {
+                    &text[..]
+                };
+                let room = width - badge.len();
+                let mut start = 0;
+                let mut line = layout::label(text, usize::MAX, false);
+                let mut used = line.runs.iter().map(|r| chrome::cells(&r.text)).sum();
+                // Keep the end of a long command (and the cursor) on screen.
+                while used >= room && start < text.len() {
+                    start += text[start..].chars().next().map_or(1, char::len_utf8);
+                    line = layout::label(&text[start..], usize::MAX, false);
+                    used = line.runs.iter().map(|r| chrome::cells(&r.text)).sum();
                 }
-                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                if used + cw > width {
-                    break;
+                if !badge.is_empty() {
+                    row.push_surface(badge, Surface::Brand, None, true, false);
                 }
-                used += cw;
-                out.push(ch);
-            }
-            if !out.is_empty() {
-                row.push_surface(&out, surface, style, bold, false);
-            }
-        };
-        if self.viewing_binary() {
-            if let Some(view) = &self.binary {
-                push_seg(" BIN ", Surface::Brand, None, true);
-                push_seg(
-                    &format!(" {} | Ctrl+K commands", view.status()),
-                    Surface::Raised,
+                for run in &line.runs {
+                    row.push_surface(&run.text, Surface::Panel, None, false, false);
+                }
+                row.push_surface(
+                    &" ".repeat(room.saturating_sub(used)),
+                    Surface::Panel,
                     None,
                     false,
+                    false,
                 );
-                if used < width {
-                    row.push_surface(
-                        &" ".repeat(width - used),
-                        Surface::Raised,
-                        None,
-                        false,
-                        false,
-                    );
-                }
-                return row;
+                return (row, Some((badge.len() + used) as u16));
             }
         }
-        let state = self.editor().state();
-        let mode = self.editor().input().mode();
-        let (mode_label, mode_surface, mode_style) = match mode {
-            Mode::Normal => (" NORMAL ", Surface::Brand, None),
-            Mode::Insert => (" INSERT ", Surface::Raised, Some(Role::Success.into())),
-            Mode::Visual => (" VISUAL ", Surface::Raised, Some(Role::Warning.into())),
-            Mode::Command => (" COMMAND ", Surface::Raised, Some(Role::Ai.into())),
+        type Segment = (String, Option<Paint>);
+        let paint = |role: Role| Some(Paint::from(role));
+        let binary = self.binary.as_ref().filter(|_| self.viewing_binary());
+        let badge = if binary.is_some() {
+            " BIN "
+        } else {
+            match self.editor().input().mode() {
+                Mode::Normal => " NORMAL ",
+                Mode::Insert => " INSERT ",
+                Mode::Visual => " VISUAL ",
+                Mode::Command => " CMD ",
+            }
         };
-        let mode_w = unicode_width::UnicodeWidthStr::width(mode_label);
-        let focus_text = if self.focus != Focus::Editor {
+        let focus = if self.focus != Focus::Editor {
             format!(" {} ", format!("{:?}", self.focus).to_uppercase())
         } else {
             String::new()
         };
-        let file = state.path().map_or_else(
-            || "[untitled]".to_string(),
-            |p| {
-                p.strip_prefix(&self.root)
-                    .unwrap_or(p)
-                    .display()
-                    .to_string()
-            },
-        );
-        let file_seg = format!(" {file}{} ", if state.is_modified() { "[+]" } else { "" });
-        let lang = language_of(state.path());
-        let (lsp_role, lsp_label) = self.lsp_status_badge();
-        let indent = state.indent();
-        let indent_tag = if indent.tabs {
-            format!("tab{}", indent.width)
-        } else {
-            format!("{}sp", indent.width)
+        let (file, modified) = match binary {
+            Some(view) => (view.summary(), false),
+            None => (
+                state.path().map_or_else(
+                    || "[untitled]".to_string(),
+                    |p| {
+                        p.strip_prefix(&self.root)
+                            .unwrap_or(p)
+                            .display()
+                            .to_string()
+                    },
+                ),
+                state.is_modified(),
+            ),
         };
-        let eol_tag = if state.line_ending() == "\r\n" {
-            "CRLF"
+        let file_room = if binary.is_some() {
+            width / 2
         } else {
-            "LF"
+            (width / 3).max(16)
         };
-        let pos = state.position().map_or(String::new(), |p| {
-            format!("Ln {}, Col {}", p.line + 1, p.scalar_column + 1)
-        });
-        let meta_seg = format!("│ {lang} │ {eol_tag} │ {indent_tag} │ {pos} │ ");
-        let notif_is_err = self.notification.starts_with("Error");
-        let notif_seg = if self.notification.is_empty() {
-            String::new()
+        let file = if chrome::cells(&file) <= file_room || binary.is_some() {
+            chrome::clip(&file, file_room)
         } else {
-            format!(" │ {}", self.notification)
+            let name = file.rsplit('/').next().unwrap_or(&file);
+            format!("…/{}", chrome::clip_name(name, file_room - 2))
         };
-        let notif_w = unicode_width::UnicodeWidthStr::width(notif_seg.as_str());
-        let file_w = unicode_width::UnicodeWidthStr::width(file_seg.as_str());
-        let focus_w = unicode_width::UnicodeWidthStr::width(focus_text.as_str());
-        let meta_w = unicode_width::UnicodeWidthStr::width(meta_seg.as_str())
-            + unicode_width::UnicodeWidthStr::width(lsp_label.as_str());
-        let compact_for_notif =
-            !notif_seg.is_empty() && mode_w + focus_w + file_w + meta_w + notif_w > width;
+        let file = format!(" {file}");
+        let position = match binary {
+            Some(_) => String::new(),
+            None => state.position().map_or(String::new(), |p| {
+                format!("Ln {}, Col {}", p.line + 1, p.scalar_column + 1)
+            }),
+        };
 
-        push_seg(mode_label, mode_surface, mode_style, true);
-        if compact_for_notif {
-            // Prioritize error/notification visibility on narrow terminals (e.g. 80x24).
-            if mode_w + focus_w + file_w + notif_w <= width {
-                if !focus_text.is_empty() {
-                    push_seg(&focus_text, Surface::Panel, Some(Role::Accent.into()), true);
-                }
-                push_seg(&file_seg, Surface::Raised, None, false);
-            } else if mode_w + file_w + notif_w <= width
-                || (!notif_is_err && mode_w + focus_w + file_w + 8 <= width)
-            {
-                push_seg(&file_seg, Surface::Raised, None, false);
-            }
-            let role = if notif_is_err {
+        let mut messages: Vec<Segment> = Vec::new();
+        let error = self.notification.starts_with("Error");
+        if error {
+            messages.push((self.notification.clone(), paint(Role::Error)));
+        }
+        let session = &self.documents[self.active].session.message;
+        // The binary view has its own message; the text editor's is not about it.
+        let session = binary.map_or(session.as_str(), |view| view.message());
+        let session = (!session.is_empty()).then(|| {
+            let role = if session.starts_with("Error") {
                 Role::Error
             } else {
                 Role::Muted
             };
-            push_seg(&notif_seg, Surface::Raised, Some(role.into()), notif_is_err);
-            if used < width {
-                row.push_surface(
-                    &" ".repeat(width - used),
-                    Surface::Raised,
-                    None,
-                    false,
-                    false,
-                );
-            }
-            return row;
-        }
-        if !focus_text.is_empty() {
-            push_seg(&focus_text, Surface::Panel, Some(Role::Accent.into()), true);
-        }
-        push_seg(&file_seg, Surface::Raised, None, false);
-        if let Some(sel) = state.selection() {
-            let lo = sel.anchor.min(sel.head);
-            let hi = sel.anchor.max(sel.head);
-            let chars = hi.saturating_sub(lo) + 1;
-            push_seg(
-                &format!("[{chars}B] "),
-                Surface::Raised,
-                Some(Role::Warning.into()),
-                true,
-            );
-        }
-        push_seg(&meta_seg, Surface::Raised, Some(Role::Muted.into()), false);
-        push_seg(&lsp_label, Surface::Raised, Some(lsp_role.into()), false);
-        let (mut errs, mut warns) = (0usize, 0usize);
-        for d in self.active_diagnostics() {
-            if d.severity.contains("error") {
-                errs += 1;
-            } else if d.severity.contains("warning") {
-                warns += 1;
+            (session.to_string(), paint(role))
+        });
+        let notice = (!error && !self.notification.is_empty())
+            .then(|| (self.notification.clone(), paint(Role::Muted)));
+        let (first, later) = match self.status_news.fresh {
+            _ if binary.is_some() => (session, notice),
+            Some(News::Notice) => (notice, session),
+            Some(News::Session) => (session, notice),
+            None => (None, session.or(notice)),
+        };
+        messages.extend(first);
+        if binary.is_none() {
+            if let Some((role, text)) = self.diagnostic_at_cursor() {
+                messages.push((text, paint(role)));
+            } else if let Some(hint) = self
+                .signature_hint
+                .as_ref()
+                .filter(|_| self.editor().input().mode() == Mode::Insert)
+            {
+                messages.push((hint.clone(), paint(Role::Ai)));
             }
         }
-        if errs > 0 || warns > 0 {
-            push_seg(" │ ", Surface::Raised, Some(Role::Muted.into()), false);
-            if errs > 0 {
-                push_seg(
-                    &format!("{errs}E "),
-                    Surface::Raised,
-                    Some(Role::Error.into()),
-                    true,
-                );
-            }
-            if warns > 0 {
-                push_seg(
-                    &format!("{warns}W"),
-                    Surface::Raised,
-                    Some(Role::Warning.into()),
-                    true,
-                );
-            }
+        messages.extend(later);
+
+        // Optional parts in the order they are shown on the right; the number
+        // is the order in which they get room on a narrow terminal.
+        let mut right: Vec<(u8, Segment)> = Vec::new();
+        if binary.is_some() {
+            right.push((6, ("Ctrl+K commands".into(), paint(Role::Muted))));
         }
-        if let Some((idx, total)) = state.last_search_info() {
-            push_seg(
-                &format!(" │ [{idx}/{total}]"),
-                Surface::Raised,
-                Some(Role::Warning.into()),
-                false,
-            );
+        if self.build_status != "Ready" {
+            let role = if self.build_status.starts_with("Succeeded") {
+                Role::Success
+            } else if self.build_status.starts_with("Failed") {
+                Role::Error
+            } else {
+                Role::Warning
+            };
+            right.push((0, (self.build_status.clone(), paint(role))));
+        }
+        let target = self
+            .target
+            .and_then(|i| self.config.targets.get(i))
+            .map_or("host", |t| t.name.as_str());
+        right.push((
+            5,
+            (format!("{target} · {}", self.profile), paint(Role::Muted)),
+        ));
+        let (lsp_role, lsp_label) = self.lsp_status_badge();
+        if binary.is_none() {
+            right.push((1, (lsp_label, paint(lsp_role))));
+        }
+        let (errors, warnings) = self.problem_counts();
+        let live = |kind: &str| {
+            self.active_diagnostics()
+                .iter()
+                .filter(|d| d.severity.contains(kind))
+                .count()
+        };
+        let (errors, warnings) = (errors.max(live("error")), warnings.max(live("warning")));
+        if errors > 0 {
+            right.push((2, (format!("{errors}E"), paint(Role::Error))));
+        }
+        if warnings > 0 {
+            right.push((2, (format!("{warnings}W"), paint(Role::Warning))));
+        }
+        if let Some((index, total)) = state.last_search_info() {
+            right.push((3, (format!("[{index}/{total}]"), paint(Role::Warning))));
         }
         if self.user.editor.auto_save {
-            push_seg(
-                " │ auto-save",
-                Surface::Raised,
-                Some(Role::Success.into()),
-                false,
-            );
+            right.push((4, ("auto-save".into(), paint(Role::Muted))));
         }
-        if !self.notification.is_empty() {
-            let role = if self.notification.starts_with("Error") {
-                Role::Error
+        let position_w = chrome::cells(&position);
+        if !position.is_empty() {
+            right.push((0, (position, None)));
+        }
+        if binary.is_none() {
+            right.push((7, ("UTF-8".into(), paint(Role::Muted))));
+        }
+        let language = if binary.is_some() {
+            String::new()
+        } else {
+            let indent = state.indent();
+            format!(
+                "  {} · {} · {}",
+                language_of(state.path()),
+                if state.line_ending() == "\r\n" {
+                    "CRLF"
+                } else {
+                    "LF"
+                },
+                if indent.tabs {
+                    format!("tab{}", indent.width)
+                } else {
+                    format!("{}sp", indent.width)
+                }
+            )
+        };
+        let selection = state.selection().map_or(String::new(), |s| {
+            format!("  {} sel", s.anchor.max(s.head) - s.anchor.min(s.head) + 1)
+        });
+
+        // An error must be readable: on a narrow terminal the file name and
+        // the optional parts give way to it.
+        let error_w = match messages.first() {
+            Some((text, _)) if error => chrome::cells(text) + 3,
+            _ => 0,
+        };
+        let crowded = error_w > 0
+            && chrome::cells(badge)
+                + chrome::cells(&focus)
+                + chrome::cells(&file)
+                + position_w
+                + error_w
+                + 3
+                > width;
+        let (focus, file, modified) = if crowded {
+            (String::new(), String::new(), false)
+        } else {
+            (focus, file, modified)
+        };
+        let modified_w = if modified { 2 } else { 0 };
+        let base = chrome::cells(badge)
+            + chrome::cells(&focus)
+            + chrome::cells(&file)
+            + modified_w
+            + chrome::cells(&selection);
+        // A message keeps a readable share before optional parts get room.
+        let wanted: usize = messages.iter().map(|(t, _)| chrome::cells(t) + 3).sum();
+        let reserved = wanted.min(width / 3).max(error_w);
+        let mut free = width.saturating_sub(base + reserved + 1);
+        let mut order: Vec<usize> = (0..right.len()).collect();
+        order.sort_by_key(|&i| right[i].0);
+        let mut shown = vec![false; right.len()];
+        let mut language_shown = false;
+        for i in order {
+            // Language details rank between the search counter and the target.
+            if right[i].0 >= 5 && !language_shown && chrome::cells(&language) <= free {
+                free -= chrome::cells(&language);
+                language_shown = true;
+            }
+            let need = chrome::cells(&right[i].1 .0) + 2;
+            if right[i].0 == 0 || need <= free {
+                shown[i] = true;
+                free = free.saturating_sub(need);
+            }
+        }
+        let right: Vec<Segment> = right
+            .into_iter()
+            .zip(shown)
+            .filter_map(|((_, segment), keep)| keep.then_some(segment))
+            .collect();
+        let right_w: usize = right.iter().map(|(t, _)| chrome::cells(t) + 2).sum();
+
+        let mut used = 0usize;
+        let mut put = |text: &str, surface: Surface, style: Option<Paint>, bold: bool| {
+            let text = chrome::clip(text, width.saturating_sub(used));
+            used += chrome::cells(&text);
+            row.push_surface(&text, surface, style, bold, false);
+        };
+        put(badge, Surface::Brand, None, true);
+        put(&focus, Surface::Panel, paint(Role::Accent), true);
+        put(&file, Surface::Panel, None, false);
+        if modified {
+            put(" ●", Surface::Panel, paint(Role::Warning), false);
+        }
+        put(&selection, Surface::Panel, paint(Role::Warning), false);
+        if language_shown {
+            put(&language, Surface::Panel, paint(Role::Muted), false);
+        }
+        let mut room = width
+            .saturating_sub(base + right_w + 1)
+            .saturating_sub(if language_shown {
+                chrome::cells(&language)
             } else {
-                Role::Muted
-            };
-            push_seg(
-                &format!(" │ {}", self.notification),
-                Surface::Raised,
-                Some(role.into()),
-                self.notification.starts_with("Error"),
-            );
+                0
+            });
+        let mut separator = "   ";
+        for (text, style) in &messages {
+            if room <= chrome::cells(separator) + 4 {
+                break;
+            }
+            put(separator, Surface::Panel, paint(Role::Muted), false);
+            room -= chrome::cells(separator);
+            let text = chrome::clip(text, room);
+            room -= chrome::cells(&text);
+            put(&text, Surface::Panel, *style, false);
+            separator = " · ";
         }
-        if used < width {
-            row.push_surface(
-                &" ".repeat(width - used),
-                Surface::Raised,
-                None,
-                false,
-                false,
-            );
+        let gap = " ".repeat(room + 1);
+        put(&gap, Surface::Panel, None, false);
+        for (index, (text, style)) in right.iter().enumerate() {
+            if index > 0 {
+                put("  ", Surface::Panel, None, false);
+            }
+            put(text, Surface::Panel, *style, false);
         }
-        row
+        let rest = " ".repeat(width.saturating_sub(used));
+        row.push_surface(&rest, Surface::Panel, None, false, false);
+        chrome::asciify(&mut row, self.ascii);
+        (row, None)
     }
     /// Mode | file | language | compiler | position | focus | message.
     #[allow(dead_code)]
@@ -6753,7 +6960,7 @@ impl Workspace {
         }
         let top = self.documents[self.active].viewport().top;
         let gutter = layout::gutter_width(self.editor().state(), width, 3, true);
-        let body = frame.rows.len().saturating_sub(1);
+        let body = frame.rows.len();
         let mut by_line: BTreeMap<usize, Vec<&Diagnostic>> = BTreeMap::new();
         for d in diags {
             by_line.entry(d.line).or_default().push(d);
@@ -6795,7 +7002,7 @@ impl Workspace {
             // Paint gutter line-number prefix in error/warning colour and replace leading space with E/W.
             if gutter > 0 && !row.runs.is_empty() {
                 let first = &row.runs[0];
-                let num_part = first.text.trim_end_matches(['│', '«', ' ']);
+                let num_part = first.text.trim_end_matches(['│', '«', '|', '<', ' ']);
                 if first.text.starts_with(' ')
                     && !num_part.trim().is_empty()
                     && num_part.trim().bytes().all(|b| b.is_ascii_digit())
@@ -6836,7 +7043,10 @@ impl Workspace {
             } else {
                 String::new()
             };
-            let msg = format!("  ← {sign}: {}{extra}", primary.message);
+            let msg = chrome::plain(
+                &format!("  ← {sign}: {}{extra}", primary.message),
+                self.ascii,
+            );
             if used + 6 < width {
                 let avail = width - used;
                 let mut out = String::new();
@@ -6860,7 +7070,7 @@ impl Workspace {
                             break;
                         }
                     }
-                    out.push('…');
+                    out.push(if self.ascii { '~' } else { '…' });
                 }
                 if !out.is_empty() {
                     row.push_surface(&out, line_surface, Some(role.into()), false, false);
@@ -6877,81 +7087,6 @@ impl Workspace {
                 }
             } else if line_surface == Surface::ActiveLine && used < width {
                 row.push_surface(&" ".repeat(width - used), line_surface, None, false, false);
-            }
-        }
-        // Keep `"Normal <name>  L:C"` intact on the compact footer while appending cursor diagnostic/signature.
-        if self.editor().input().command_prompt().is_none()
-            && self.documents[self.active].session.message.is_empty()
-        {
-            if let (Some((role, msg)), Some(hint_row)) = (
-                self.diagnostic_at_cursor().or_else(|| {
-                    self.signature_hint
-                        .as_ref()
-                        .filter(|_| self.editor().input().mode() == Mode::Insert)
-                        .map(|s| (Role::Ai, s.clone()))
-                }),
-                frame.rows.last_mut(),
-            ) {
-                let content: String = hint_row.runs.iter().map(|r| r.text.as_str()).collect();
-                let trimmed = content.trim_end();
-                let used = UnicodeWidthStr::width(trimmed);
-                let msg_w = UnicodeWidthStr::width(msg.as_str());
-                if used + 3 + msg_w <= width {
-                    let mut next = Row::default();
-                    next.push_surface(
-                        trimmed,
-                        Surface::Panel,
-                        Some(Role::Muted.into()),
-                        false,
-                        false,
-                    );
-                    next.push_surface(
-                        " │ ",
-                        Surface::Panel,
-                        Some(Role::Muted.into()),
-                        false,
-                        false,
-                    );
-                    next.push_surface(&msg, Surface::Panel, Some(role.into()), false, false);
-                    let total = used + 3 + msg_w;
-                    if total < width {
-                        next.push_surface(
-                            &" ".repeat(width - total),
-                            Surface::Panel,
-                            None,
-                            false,
-                            false,
-                        );
-                    }
-                    *hint_row = next;
-                } else {
-                    // When the editor pane is narrow, show the full diagnostic message on the footer.
-                    let mut next = Row::default();
-                    let mut clipped = String::new();
-                    let mut cw_used = 0usize;
-                    for ch in msg.chars() {
-                        if ch.is_control() {
-                            continue;
-                        }
-                        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                        if cw_used + cw > width {
-                            break;
-                        }
-                        cw_used += cw;
-                        clipped.push(ch);
-                    }
-                    next.push_surface(&clipped, Surface::Panel, Some(role.into()), false, false);
-                    if cw_used < width {
-                        next.push_surface(
-                            &" ".repeat(width - cw_used),
-                            Surface::Panel,
-                            None,
-                            false,
-                            false,
-                        );
-                    }
-                    *hint_row = next;
-                }
             }
         }
     }
@@ -6972,8 +7107,7 @@ impl Workspace {
         let mut lines = s.text.split('\n');
         let first = lines.next().unwrap_or("");
         let rest: Vec<&str> = lines.collect();
-        // Text rows end before the compact 1-line editor footer.
-        let body = frame.rows.len().saturating_sub(1);
+        let body = frame.rows.len();
         let Some(row) = frame.rows.get(y).filter(|_| y < body) else {
             return;
         };
@@ -7006,12 +7140,149 @@ impl Workspace {
         // Keep the frame height: drop the text rows pushed below the view.
         frame.rows.drain(body..body + shown);
     }
+    /// Colours for the screen writer: theme, `[ui.colors]` and transparency.
+    pub fn look(&self) -> Look {
+        let mut look = Look::new(match self.config.theme.as_str() {
+            "dark" | "obsidian-amber" => Theme::Dark,
+            "light" => Theme::Light,
+            _ => Theme::Mono,
+        });
+        for (name, colour) in &self.user.ui.colors {
+            if let Some(rgb) = parse_hex(colour) {
+                look.tokens.set(name, rgb);
+            }
+        }
+        look.transparent = self.user.ui.transparent;
+        look
+    }
+    /// Open files, above the editor only (`x0` is the editor's first column),
+    /// with the version at the right edge when there is room.
+    fn draw_tabs(&mut self, x0: usize, width: usize) -> Row {
+        let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let base_name = |path: Option<&Path>| {
+            path.and_then(Path::file_name)
+                .map_or("[untitled]".to_string(), |n| {
+                    n.to_string_lossy().into_owned()
+                })
+        };
+        for doc in &self.documents {
+            *name_counts
+                .entry(base_name(doc.editor().state().path()))
+                .or_default() += 1;
+        }
+        let tab_label = |doc: &TuiEditor| -> String {
+            let path = doc.editor().state().path();
+            let bn = base_name(path);
+            if name_counts.get(&bn).copied().unwrap_or(0) > 1 {
+                if let Some(parent) = path.and_then(Path::parent).and_then(Path::file_name) {
+                    return format!("{}/{bn}", parent.to_string_lossy());
+                }
+            }
+            bn
+        };
+        let mut row = Row::default();
+        let mut x = 0usize;
+        self.hits.tabs.clear();
+        let total = self.documents.len();
+        let max_visible = (width / 18).max(1);
+        let mut first = (self.active + 1).saturating_sub(max_visible);
+        if first + max_visible > total {
+            first = total.saturating_sub(max_visible);
+        }
+        for (i, doc) in self.documents.iter().enumerate().skip(first) {
+            let active = !self.binary_active && i == self.active;
+            let modified = doc.editor().state().is_modified();
+            let name = chrome::clip_name(&tab_label(doc), 32.min(width.saturating_sub(5).max(4)));
+            let mark = if modified { " ●" } else { "" };
+            let close = if active { " ×" } else { "" };
+            let core = 1 + chrome::cells(&name) + chrome::cells(mark);
+            if x + core > width {
+                break;
+            }
+            let style = Some(Paint::from(if active { Role::Accent } else { Role::Muted }));
+            row.push_surface(" ", Surface::Default, None, false, false);
+            row.push_surface(&name, Surface::Default, style, active, active);
+            row.push_surface(
+                mark,
+                Surface::Default,
+                Some(Role::Warning.into()),
+                false,
+                false,
+            );
+            if let Some(area) = Area::new(x0 + x, 0, core, 1) {
+                self.hits.tabs.push((area, TabHit::Doc(i)));
+            }
+            x += core;
+            let close_w = chrome::cells(close);
+            if close_w > 0 && x + close_w <= width {
+                row.push_surface(
+                    close,
+                    Surface::Default,
+                    Some(Role::Muted.into()),
+                    false,
+                    false,
+                );
+                if let Some(area) = Area::new(x0 + x, 0, close_w, 1) {
+                    self.hits.tabs.push((area, TabHit::CloseDoc(i)));
+                }
+                x += close_w;
+            }
+            if x + 2 <= width {
+                row.push_surface("  ", Surface::Default, None, false, false);
+                x += 2;
+            }
+        }
+        if let Some(view) = &self.binary {
+            let name = view
+                .path()
+                .file_name()
+                .map_or("binary".into(), |n| n.to_string_lossy());
+            let mark = if view.file.is_modified() { " ●" } else { "" };
+            let tab = format!(" [BIN] {name}{mark} ");
+            let w = chrome::cells(&tab);
+            if x + w <= width {
+                let active = self.binary_active;
+                let style = if active { Role::Accent } else { Role::Ai };
+                row.push_surface(&tab, Surface::Default, Some(style.into()), active, false);
+                if let Some(area) = Area::new(x0 + x, 0, w, 1) {
+                    self.hits.tabs.push((area, TabHit::Binary));
+                }
+                x += w;
+            }
+        }
+        let version = format!("EmbedIDE {} ", env!("CARGO_PKG_VERSION"));
+        let version_w = chrome::cells(&version);
+        if x + version_w + 2 <= width {
+            row.push_surface(
+                &" ".repeat(width - x - version_w),
+                Surface::Default,
+                None,
+                false,
+                false,
+            );
+            row.push_surface(
+                &version,
+                Surface::Default,
+                Some(Role::Muted.into()),
+                false,
+                false,
+            );
+        }
+        row
+    }
     /// Compose an adaptive bounded frame, reusing the editor's cached grapheme layout.
     pub fn frame(&mut self) -> Result<Frame, FrontendError> {
         let width = usize::from(self.size.0.min(1024)).saturating_sub(1);
         let height = usize::from(self.size.1.min(256));
         self.hits = Hits::default();
         self.validate_popup();
+        let position = self.editor().state().position();
+        let (line, column) = position.map_or((0, 0), |p| (p.line, p.scalar_column));
+        self.status_news.observe(
+            &self.notification,
+            &self.documents[self.active].session.message,
+            (self.active, line, column),
+        );
         if height < 6 || width < 12 {
             self.documents[self.active].size = self.size;
             let mut frame = self.documents[self.active].frame()?;
@@ -7034,299 +7305,69 @@ impl Workspace {
             }
             return Ok(frame);
         }
-        let project = self.root.file_name().unwrap_or_default().to_string_lossy();
-        let target = self
-            .target
-            .and_then(|i| self.config.targets.get(i))
-            .map(|t| t.name.as_str())
-            .unwrap_or("host / unconfigured");
-        let build_role = if self.build_status.starts_with("Succeeded") {
-            Role::Success
-        } else if self.build_status.starts_with("Failed") {
-            Role::Error
-        } else if self.build_status.starts_with("Running") {
-            Role::Warning
-        } else {
-            Role::Muted
-        };
-        let (lsp_role, lsp_tag) = self.lsp_status_badge();
-        let mut top_row = Row::default();
-        let mut tx = 0usize;
-        let mut push_top = |text: &str, surf: Surface, style: Option<Paint>, bold: bool| {
-            if tx >= width || text.is_empty() {
-                return;
-            }
-            let mut out = String::new();
-            for ch in text.chars() {
-                if ch.is_control() {
-                    continue;
-                }
-                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                if tx + cw > width {
-                    break;
-                }
-                tx += cw;
-                out.push(ch);
-            }
-            if !out.is_empty() {
-                top_row.push_surface(&out, surf, style, bold, false);
-            }
-        };
-        push_top(
-            &format!(" EmbedIDE {} ", env!("CARGO_PKG_VERSION")),
-            Surface::Brand,
-            None,
-            true,
-        );
-        push_top(" │ ", Surface::Raised, Some(Role::Muted.into()), false);
-        push_top(
-            &self.build_status,
-            Surface::Raised,
-            Some(build_role.into()),
-            true,
-        );
-        push_top(
-            &format!(" │ {project} │ {target} │ {} │ ", self.profile),
-            Surface::Raised,
-            Some(Role::Muted.into()),
-            false,
-        );
-        push_top(&lsp_tag, Surface::Raised, Some(lsp_role.into()), false);
-        let all_probs = self.all_problems();
-        let tot_e = all_probs
-            .iter()
-            .filter(|d| d.severity.contains("error"))
-            .count();
-        let tot_w = all_probs
-            .iter()
-            .filter(|d| d.severity.contains("warning"))
-            .count();
-        if tot_e > 0 || tot_w > 0 {
-            push_top(" │ ", Surface::Raised, Some(Role::Muted.into()), false);
-            if tot_e > 0 {
-                push_top(
-                    &format!("{tot_e}E "),
-                    Surface::Raised,
-                    Some(Role::Error.into()),
-                    true,
-                );
-            }
-            if tot_w > 0 {
-                push_top(
-                    &format!("{tot_w}W"),
-                    Surface::Raised,
-                    Some(Role::Warning.into()),
-                    true,
-                );
-            }
-        }
-        if tx < width {
-            top_row.push_surface(&" ".repeat(width - tx), Surface::Raised, None, false, false);
-        }
-        let mut rows = vec![top_row];
-
-        // Non-rotating stable clickable tab strip (disambiguates duplicate basenames).
-        let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for doc in &self.documents {
-            let bn = doc
-                .editor()
-                .state()
-                .path()
-                .and_then(Path::file_name)
-                .map_or("[untitled]".to_string(), |n| {
-                    n.to_string_lossy().into_owned()
-                });
-            *name_counts.entry(bn).or_default() += 1;
-        }
-        let tab_label = |doc: &TuiEditor| -> String {
-            let path = doc.editor().state().path();
-            let bn = path
-                .and_then(Path::file_name)
-                .map_or("[untitled]".to_string(), |n| {
-                    n.to_string_lossy().into_owned()
-                });
-            if name_counts.get(&bn).copied().unwrap_or(0) > 1 {
-                if let Some(parent) = path.and_then(Path::parent).and_then(Path::file_name) {
-                    return format!("{}/{bn}", parent.to_string_lossy());
-                }
-            }
-            bn
-        };
-        let mut tab_row = Row::default();
-        let mut tab_x = 0usize;
-        self.hits.tabs.clear();
-        let total_tabs = self.documents.len();
-        let est_slot = 18usize;
-        let max_vis = (width / est_slot).max(1);
-        let mut win_start = if self.active >= max_vis {
-            self.active + 1 - max_vis
-        } else {
-            0
-        };
-        if win_start + max_vis > total_tabs {
-            win_start = total_tabs.saturating_sub(max_vis);
-        }
-        for (i, doc) in self.documents.iter().enumerate().skip(win_start) {
-            let active = !self.binary_active && i == self.active;
-            let name = tab_label(doc);
-            let mod_mark = if doc.editor().state().is_modified() {
-                "*"
-            } else {
-                ""
-            };
-            let prefix = if active { ">" } else { " " };
-            let core_text = format!("{prefix}{name}{mod_mark}");
-            let close_part = if active { " × " } else { "  " };
-            let full_w =
-                UnicodeWidthStr::width(core_text.as_str()) + UnicodeWidthStr::width(close_part);
-            if tab_x + full_w > width && i > self.active {
-                break;
-            }
-            let surf = if active {
-                Surface::Raised
-            } else {
-                Surface::Panel
-            };
-            let fg = if active {
-                Some(Role::Accent.into())
-            } else if !mod_mark.is_empty() {
-                Some(Role::Warning.into())
-            } else {
-                Some(Role::Muted.into())
-            };
-            let cw = UnicodeWidthStr::width(core_text.as_str());
-            let close_w = UnicodeWidthStr::width(close_part);
-            if tab_x + cw > width {
-                break;
-            }
-            tab_row.push_surface(&core_text, surf, fg, active, false);
-            if let Some(a) = Area::new(tab_x, 1, cw, 1) {
-                self.hits.tabs.push((a, TabHit::Doc(i)));
-            }
-            tab_x += cw;
-            if tab_x + close_w <= width {
-                tab_row.push_surface(
-                    close_part,
-                    surf,
-                    if active {
-                        Some(Role::Muted.into())
-                    } else {
-                        None
-                    },
-                    false,
-                    false,
-                );
-                if active {
-                    if let Some(a) = Area::new(tab_x, 1, close_w, 1) {
-                        self.hits.tabs.push((a, TabHit::CloseDoc(i)));
-                    }
-                }
-                tab_x += close_w;
-            }
-        }
-        if let Some(view) = &self.binary {
-            let bname = view
-                .path()
-                .file_name()
-                .map_or("binary".into(), |n| n.to_string_lossy());
-            let btab = format!(
-                "{}[BIN] {}{} ",
-                if self.binary_active { ">" } else { " " },
-                bname,
-                if view.file.is_modified() { "*" } else { "" }
-            );
-            let bw = UnicodeWidthStr::width(btab.as_str());
-            if tab_x + bw <= width {
-                let surf = if self.binary_active {
-                    Surface::Raised
-                } else {
-                    Surface::Panel
-                };
-                let fg = if self.binary_active {
-                    Some(Role::Accent.into())
-                } else {
-                    Some(Role::Ai.into())
-                };
-                tab_row.push_surface(&btab, surf, fg, self.binary_active, false);
-                if let Some(a) = Area::new(tab_x, 1, bw, 1) {
-                    self.hits.tabs.push((a, TabHit::Binary));
-                }
-                tab_x += bw;
-            }
-        }
-        if tab_x < width {
-            tab_row.push_surface(
-                &" ".repeat(width - tab_x),
-                Surface::Panel,
-                None,
-                false,
-                false,
-            );
-        }
-        rows.push(tab_row);
-        let area = height - 3;
+        let columns = width + 1;
+        // Everything but the tab strip (row 0) and the status line.
+        let area = height - 2;
         let bottom_focus = matches!(self.focus, Focus::Panel | Focus::Terminal);
-        let panel_height = if self.panel_visible && bottom_focus && (height < 16 || width < 60) {
-            area
-        } else if self.panel_visible && height >= 16 {
-            if self.focus == Focus::Terminal {
-                (area / 2).clamp(6, 24)
-            } else {
-                (area / 3).clamp(4, 10)
-            }
-        } else {
+        let open = self.drawer_open || bottom_focus;
+        let panel_height = if !self.panel_visible {
             0
+        } else if bottom_focus && (height < 16 || width < 60) {
+            area
+        } else if height < 16 {
+            0
+        } else if !open {
+            1
+        } else if self.panel == Panel::Terminal && (self.focus == Focus::Terminal) {
+            (area / 2).clamp(6, 24)
+        } else {
+            (area / 3).clamp(4, 10)
         };
         let editor_height = area - panel_height;
-        let side_width = if self.explorer_visible && width >= 80 {
-            24.min(width / 3)
-        } else {
+        // Wide: explorer about a fifth, AI about a quarter, the editor the rest.
+        let side_width = if !self.explorer_visible || width < 80 {
             0
+        } else if columns >= 140 {
+            (columns / 5).clamp(28, 40)
+        } else {
+            (columns / 5).clamp(22, 28)
         };
-        let ai_width = if self.assistant_visible && width >= 100 {
-            (width / 3).clamp(30, 64)
-        } else {
+        let ai_width = if !self.assistant_visible || width < 100 {
             0
+        } else if columns >= 140 {
+            (columns / 4).clamp(36, 64)
+        } else {
+            // Medium terminals keep chat replies readable.
+            (columns / 3).clamp(30, 38)
         };
         let overlay_tree =
             self.explorer_visible && self.focus == Focus::Explorer && side_width == 0;
         let overlay_ai = self.focus == Focus::Assistant && ai_width == 0;
         let mut cursor = None;
-        self.hits.bottom = Area::new(0, 2 + editor_height, width, panel_height);
-        if editor_height > 0 {
+        self.hits.bottom = Area::new(0, 1 + editor_height, width, panel_height);
+        // The side panels start next to the tabs and end with the editor.
+        let block = editor_height + 1;
+        let mut rows = Vec::with_capacity(height);
+        if overlay_tree {
+            self.hits.tree = Area::new(0, 0, width, block);
+            rows.extend(self.draw_tree(width, block));
+        } else if overlay_ai {
+            self.hits.assistant = Area::new(0, 0, width, block);
+            let (mut ai, ai_cursor) = self.assistant.rows(width, block, true);
+            for row in &mut ai {
+                chrome::asciify(row, self.ascii);
+            }
+            cursor = ai_cursor;
+            rows.extend(ai);
+        } else {
             let left = if side_width > 0 { side_width + 1 } else { 0 };
             let right = if ai_width > 0 { ai_width + 1 } else { 0 };
             let editor_width = width.saturating_sub(left + right);
-            match (overlay_tree, overlay_ai) {
-                (true, _) => {
-                    self.hits.tree = Area::new(0, 2, width, editor_height);
-                    self.hits.editor = None;
-                    self.hits.assistant = None;
-                }
-                (_, true) => {
-                    self.hits.tree = None;
-                    self.hits.editor = None;
-                    self.hits.assistant = Area::new(0, 2, width, editor_height);
-                }
-                _ => {
-                    self.hits.tree = Area::new(0, 2, side_width, editor_height);
-                    self.hits.editor = Area::new(
-                        left,
-                        2,
-                        editor_width,
-                        editor_height.saturating_sub(1).max(1),
-                    );
-                    self.hits.assistant =
-                        Area::new(left + editor_width + 1, 2, ai_width, editor_height);
-                }
-            }
-            if overlay_tree {
-                rows.extend(self.draw_tree(width, editor_height));
-            } else if overlay_ai {
-                let (ai, ai_cursor) = self.assistant.rows(width, editor_height, true);
-                cursor = ai_cursor.map(|(x, y)| (x, y + 2));
-                rows.extend(ai);
-            } else {
+            let mut editor_rows = Vec::new();
+            if editor_height > 0 {
+                self.hits.tree = Area::new(0, 0, side_width, block);
+                self.hits.editor = Area::new(left, 1, editor_width, editor_height);
+                self.hits.assistant = Area::new(left + editor_width + 1, 0, ai_width, block);
                 self.documents[self.active].size =
                     ((editor_width + 1) as u16, editor_height as u16);
                 let (matching_bracket, search_pattern, search_info) = {
@@ -7346,6 +7387,9 @@ impl Workspace {
                     search_pattern: search_pattern.as_deref(),
                     search_info,
                     gutter_divider: true,
+                    no_footer: true,
+                    blank_past_end: true,
+                    ascii: self.ascii,
                 };
                 let mut frame = self.documents[self.active].frame_with(&opts)?;
                 self.annotate_diagnostics(&mut frame, editor_width);
@@ -7356,114 +7400,130 @@ impl Workspace {
                         frame.cursor = None;
                     }
                 }
-                cursor = if self.focus == Focus::Editor {
-                    frame.cursor.map(|(x, y)| (x + left as u16, y + 2))
-                } else {
-                    None
-                };
-                let tree = if side_width > 0 {
-                    self.draw_tree(side_width, editor_height)
-                } else {
-                    Vec::new()
-                };
-                let (ai, ai_cursor) = if ai_width > 0 {
-                    self.assistant
-                        .rows(ai_width, editor_height, self.focus == Focus::Assistant)
-                } else {
-                    (Vec::new(), None)
-                };
-                if let Some((x, y)) = ai_cursor {
-                    cursor = Some((x + (left + editor_width + 1) as u16, y + 2));
+                if self.focus == Focus::Editor {
+                    cursor = frame.cursor.map(|(x, y)| (x + left as u16, y + 1));
                 }
-                let mut tree = tree.into_iter();
-                let mut ai = ai.into_iter();
-                let tree_div_role = if self.focus == Focus::Explorer {
+                editor_rows = frame.rows;
+            }
+            let mut tabs = self.draw_tabs(left, editor_width);
+            chrome::asciify(&mut tabs, self.ascii);
+            let tree = if side_width > 0 {
+                self.draw_tree(side_width, block)
+            } else {
+                Vec::new()
+            };
+            let (mut ai, ai_cursor) = if ai_width > 0 {
+                self.assistant
+                    .rows(ai_width, block, self.focus == Focus::Assistant)
+            } else {
+                (Vec::new(), None)
+            };
+            for row in &mut ai {
+                chrome::asciify(row, self.ascii);
+            }
+            if let Some((x, y)) = ai_cursor {
+                cursor = Some((x + (left + editor_width + 1) as u16, y));
+            }
+            let mut tree = tree.into_iter();
+            let mut ai = ai.into_iter();
+            let mut editor_rows = std::iter::once(tabs).chain(editor_rows);
+            let divider = if self.ascii { "|" } else { "│" };
+            let role = |focused: bool| {
+                Some(Paint::from(if focused {
                     Role::Accent
                 } else {
-                    Role::Muted
-                };
-                let ai_div_role = if self.focus == Focus::Assistant {
-                    Role::Accent
-                } else {
-                    Role::Muted
-                };
-                for editor_row in frame.rows.into_iter().take(editor_height) {
-                    let mut row = Row::default();
-                    if side_width > 0 {
-                        let mut t = tree.next().unwrap_or_default();
-                        pad(&mut t, side_width);
-                        row.runs.extend(t.runs);
-                        row.push_styled("│", false, Some(tree_div_role.into()));
-                    }
-                    let mut e = editor_row;
-                    if ai_width > 0 {
-                        pad(&mut e, editor_width);
-                    }
-                    row.runs.extend(e.runs);
-                    if ai_width > 0 {
-                        row.push_styled("│", false, Some(ai_div_role.into()));
-                        row.runs.extend(ai.next().unwrap_or_default().runs);
-                    }
-                    rows.push(row);
+                    Role::Border
+                }))
+            };
+            for _ in 0..block {
+                let mut row = Row::default();
+                if side_width > 0 {
+                    let mut t = tree.next().unwrap_or_default();
+                    pad(&mut t, side_width);
+                    row.runs.extend(t.runs);
+                    row.push_styled(divider, false, role(self.focus == Focus::Explorer));
                 }
+                let mut e = editor_rows.next().unwrap_or_default();
+                if ai_width > 0 {
+                    pad(&mut e, editor_width);
+                }
+                row.runs.extend(e.runs);
+                if ai_width > 0 {
+                    row.push_styled(divider, false, role(self.focus == Focus::Assistant));
+                    row.runs.extend(ai.next().unwrap_or_default().runs);
+                }
+                rows.push(row);
             }
         }
-        rows.resize_with(2 + editor_height, Row::default);
+        rows.resize_with(block, Row::default);
         if let (Some(popup), Some(area), Some((x, y))) = (&self.popup, self.hits.editor, cursor) {
-            self.hits.popup = draw_popup(popup, area, (x, y), &mut rows);
+            self.hits.popup = draw_popup(popup, area, (x, y), &mut rows, self.ascii);
         }
         if let (Some(card), Some(area)) = (&self.hover_card, self.hits.editor) {
             if card.doc == self.active && card.cursor == self.editor().state().cursor() {
-                draw_hover_card(&card.text, area, card.anchor, &mut rows);
+                draw_hover_card(&card.text, area, card.anchor, &mut rows, self.ascii);
             }
         }
-        if panel_height > 0 && self.panel == Panel::Terminal {
+        if panel_height > 1 && self.panel == Panel::Terminal {
             let (term_rows, term_cursor) = self.draw_terminal(width, panel_height);
             if let Some((x, y)) = term_cursor {
-                cursor = Some((x, y + (2 + editor_height) as u16));
+                cursor = Some((x, y + block as u16));
             }
             rows.extend(term_rows);
-        } else {
+        } else if panel_height > 0 {
             let panel_rows = self.draw_panel(width, panel_height);
             rows.extend(panel_rows);
         }
-        rows.push(self.draw_status_bar(width));
+        let (status, command_cursor) = self.draw_status_bar(width);
+        if let Some(x) = command_cursor {
+            cursor = Some((x, rows.len() as u16));
+        }
+        rows.push(status);
         if let Some(dialog) = &self.dialog {
             cursor = None;
             let mut overlay = Vec::new();
             match dialog {
                 Dialog::Palette { query, selected } => {
-                    overlay.push(layout::label(
-                        &format!("COMMANDS > {query}_  (Enter execute, Esc cancel)"),
+                    overlay.push(dialog_row(
+                        &format!(" COMMANDS > {query}_  (Enter execute, Esc cancel)"),
                         width,
+                        Some(Role::Accent),
                         true,
                     ));
                     let choices = self.choices(query);
                     let available = height.saturating_sub(4);
                     let first = selected.saturating_sub(available.saturating_sub(1));
                     for (i, (_, label)) in choices.iter().enumerate().skip(first).take(available) {
-                        overlay.push(layout::label(
-                            &format!("{} {label}", if i == *selected { ">" } else { " " }),
+                        overlay.push(dialog_row(
+                            &format!(" {} {label}", if i == *selected { "▸" } else { " " }),
                             width,
+                            None,
                             i == *selected,
                         ));
                     }
                     if choices.is_empty() {
-                        overlay.push(layout::label(
-                            "No matching commands or configured targets",
+                        overlay.push(dialog_row(
+                            " No matching commands or configured targets",
                             width,
+                            Some(Role::Muted),
                             false,
                         ));
                     }
                 }
                 Dialog::Input { label, text, .. } => {
-                    overlay.push(layout::label(label, width, true));
-                    overlay.push(layout::label(&format!("> {text}_"), width, false));
+                    overlay.push(dialog_row(
+                        &format!(" {label}"),
+                        width,
+                        Some(Role::Accent),
+                        false,
+                    ));
+                    overlay.push(dialog_row(&format!(" > {text}_"), width, None, false));
                 }
                 Dialog::Confirm { text, .. } => {
-                    overlay.push(layout::label(
-                        "CONFIRM | y accepts | n / Esc cancels",
+                    overlay.push(dialog_row(
+                        " CONFIRM | y accepts | n / Esc cancels",
                         width,
+                        Some(Role::Warning),
                         true,
                     ));
                     let mut line = String::new();
@@ -7472,22 +7532,23 @@ impl Workspace {
                             > width
                             && !line.is_empty()
                         {
-                            overlay.push(layout::label(&line, width, false));
+                            overlay.push(dialog_row(&line, width, None, false));
                             line.clear();
                         }
                         line.push_str(word);
                         line.push(' ');
                     }
                     if !line.is_empty() {
-                        overlay.push(layout::label(&line, width, false));
+                        overlay.push(dialog_row(&line, width, None, false));
                     }
                 }
             }
-            for (i, row) in overlay
+            for (i, mut row) in overlay
                 .into_iter()
                 .take(height.saturating_sub(2))
                 .enumerate()
             {
+                chrome::asciify(&mut row, self.ascii);
                 rows[i + 1] = row;
             }
         }
@@ -7559,11 +7620,7 @@ pub fn run_with(
             dirty |= app.tick();
             guard.set_mouse(app.mouse)?;
             if dirty {
-                screen.set_theme(match app.config.theme.as_str() {
-                    "dark" => Theme::Dark,
-                    "light" => Theme::Light,
-                    _ => Theme::Mono,
-                });
+                screen.set_look(app.look());
                 screen.draw(&app.frame()?, &mut io::stdout())?;
                 dirty = false;
             }
@@ -7642,6 +7699,7 @@ fn draw_popup(
     area: Area,
     cursor: (u16, u16),
     rows: &mut [Row],
+    ascii: bool,
 ) -> Option<(Area, usize, usize)> {
     let (x, y) = (usize::from(cursor.0), usize::from(cursor.1));
     let (top, bottom) = (usize::from(area.y), usize::from(area.y + area.height));
@@ -7660,7 +7718,10 @@ fn draw_popup(
     } else {
         above
     };
-    let (lines, w) = popup.rows(room, width);
+    let (mut lines, w) = popup.rows(room, width);
+    for line in &mut lines {
+        chrome::asciify(line, ascii);
+    }
     if lines.is_empty() {
         return None;
     }
@@ -7687,7 +7748,33 @@ fn draw_popup(
     Area::new(column, first, w, lines.len()).map(|a| (a, item_rows, first_index))
 }
 
-fn draw_hover_card(text: &str, area: Area, anchor: (u16, u16), rows: &mut [Row]) {
+/// A dialog line over the editor: a popup surface, optionally highlighted.
+fn dialog_row(text: &str, width: usize, role: Option<Role>, highlight: bool) -> Row {
+    let surface = if highlight && role.is_none() {
+        Surface::Selection
+    } else {
+        Surface::Raised
+    };
+    // `label` keeps control and bidirectional characters visible as escapes.
+    let mut row = layout::label(text, width, highlight);
+    for run in &mut row.runs {
+        run.surface = surface;
+        run.style = role.map(Paint::from);
+    }
+    let used: usize = row.runs.iter().map(|r| chrome::cells(&r.text)).sum();
+    row.push_full(
+        &" ".repeat(width.saturating_sub(used)),
+        highlight,
+        None,
+        surface,
+        false,
+        false,
+        None,
+    );
+    row
+}
+
+fn draw_hover_card(text: &str, area: Area, anchor: (u16, u16), rows: &mut [Row], ascii: bool) {
     let max_w = usize::from(area.width).min(72);
     let max_lines = usize::from(area.height).min(10).saturating_sub(2);
     if max_w < 12 || max_lines == 0 {
@@ -7747,11 +7834,15 @@ fn draw_hover_card(text: &str, area: Area, anchor: (u16, u16), rows: &mut [Row])
             .max(usize::from(area.y))
     };
     let border_line = "─".repeat(box_w.saturating_sub(2));
+    let paint = |mut row: Row| {
+        chrome::asciify(&mut row, ascii);
+        row
+    };
     let mut top_r = Row::default();
     top_r.push_surface(
         &format!("┌{border_line}┐"),
         Surface::Raised,
-        Some(Role::Accent.into()),
+        Some(Role::Border.into()),
         false,
         false,
     );
@@ -7759,19 +7850,19 @@ fn draw_hover_card(text: &str, area: Area, anchor: (u16, u16), rows: &mut [Row])
     bot_r.push_surface(
         &format!("└{border_line}┘"),
         Surface::Raised,
-        Some(Role::Accent.into()),
+        Some(Role::Border.into()),
         false,
         false,
     );
     if let Some(row) = rows.get_mut(top) {
-        *row = popup::overlay(row, col, &top_r, box_w);
+        *row = popup::overlay(row, col, &paint(top_r), box_w);
     }
     for (i, line) in wrapped.iter().enumerate() {
         let mut r = Row::default();
         r.push_surface(
             "│",
             Surface::Raised,
-            Some(Role::Accent.into()),
+            Some(Role::Border.into()),
             false,
             false,
         );
@@ -7785,16 +7876,16 @@ fn draw_hover_card(text: &str, area: Area, anchor: (u16, u16), rows: &mut [Row])
         r.push_surface(
             "│",
             Surface::Raised,
-            Some(Role::Accent.into()),
+            Some(Role::Border.into()),
             false,
             false,
         );
         if let Some(row) = rows.get_mut(top + 1 + i) {
-            *row = popup::overlay(row, col, &r, box_w);
+            *row = popup::overlay(row, col, &paint(r), box_w);
         }
     }
     if let Some(row) = rows.get_mut(top + 1 + wrapped.len()) {
-        *row = popup::overlay(row, col, &bot_r, box_w);
+        *row = popup::overlay(row, col, &paint(bot_r), box_w);
     }
 }
 
@@ -8096,6 +8187,62 @@ fn unknown_key_commands_map(keys: &BTreeMap<String, String>) -> Vec<String> {
         .collect()
 }
 
+/// `[ui]` of the user's `config.toml` wins over the project's theme.
+fn apply_user_ui(config: &mut NativeConfig, user: &UserConfig) -> Vec<String> {
+    if let Some(theme) = &user.ui.theme {
+        config.theme.clone_from(theme);
+    }
+    let mut probe = Look::default().tokens;
+    user.ui
+        .colors
+        .keys()
+        .filter(|name| !probe.set(name, (0, 0, 0)))
+        .map(|name| {
+            format!(
+                "config.toml: ui.colors.{} is not a colour name",
+                sanitize(name)
+            )
+        })
+        .collect()
+}
+
+/// Add the programs the user's own `config.toml` names; project files cannot set them.
+/// A language server the project disabled stays disabled.
+fn apply_user_native(config: &mut NativeConfig, user: &UserConfig) -> Vec<String> {
+    let mut notes = Vec::new();
+    let native = &user.native;
+    config.tools.extend(native.tools.clone());
+    config.environment.extend(native.environment.clone());
+    for (language, server) in &native.completion.servers {
+        if !core::config::LSP_LANGUAGES.contains(&language.as_str()) {
+            notes.push(format!(
+                "config.toml: native.completion.servers.{language} is not a supported language"
+            ));
+        } else if !config.completion.servers.contains_key(language) {
+            config.completion.servers.insert(
+                language.clone(),
+                core::config::LspServerConfig {
+                    command: server.command.clone(),
+                    args: server.args.clone(),
+                    initialization_options: server.initialization_options.clone(),
+                },
+            );
+        }
+    }
+    config.binary.objdump = native.binary.objdump.clone();
+    config.binary.llvm_objdump = native.binary.llvm_objdump.clone();
+    notes
+}
+
+fn ignored_settings_note(ignored: &[String]) -> Option<String> {
+    (!ignored.is_empty()).then(|| {
+        format!(
+            "Ignored from embedide.json / embedide.local.json (set under [native] in config.toml): {}",
+            sanitize(&ignored.join(", "))
+        )
+    })
+}
+
 /// User configuration, project manifest and any problems loading them.
 /// Errors never stop the IDE from opening; they appear in Settings.
 fn load_configs(root: &Path) -> (UserConfig, Option<Manifest>, Vec<String>) {
@@ -8108,6 +8255,14 @@ fn load_configs(root: &Path) -> (UserConfig, Option<Manifest>, Vec<String>) {
         notes.push(format!("embedide.toml ignored: {}", e.0));
         None
     });
+    if let Some(ignored) = manifest.as_ref().map(Manifest::ignored_env) {
+        if !ignored.is_empty() {
+            notes.push(format!(
+                "Ignored from embedide.toml (set in your shell): {}",
+                sanitize(&ignored.join(", "))
+            ));
+        }
+    }
     (user, manifest, notes)
 }
 
@@ -8188,7 +8343,7 @@ fn gutter_width(row: &Row) -> usize {
     }
     if cells > before_digits {
         match chars.next() {
-            Some('│' | '«') => {
+            Some('│' | '«' | '|' | '<') => {
                 cells += 1;
                 if matches!(chars.next(), Some(' ')) {
                     cells += 1;
@@ -8393,6 +8548,28 @@ mod tests {
 
     fn text(row: &Row) -> String {
         row.runs.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    #[test]
+    fn programs_come_from_user_config_and_a_project_may_only_disable_servers() {
+        let user = UserConfig::parse(
+            "[native.tools]\nrg = \"/opt/rg\"\n[native.environment]\nCC = \"clang\"\n\
+             [native.binary]\nobjdump = \"/opt/objdump\"\n\
+             [native.completion.servers.c]\ncommand = \"my-clangd\"\n\
+             [native.completion.servers.zig]\ncommand = \"my-zls\"\n",
+        )
+        .unwrap();
+        let mut config = NativeConfig::default();
+        config
+            .completion
+            .servers
+            .insert("zig".into(), Default::default());
+        assert!(apply_user_native(&mut config, &user).is_empty());
+        assert_eq!(config.tools["rg"], "/opt/rg");
+        assert_eq!(config.environment["CC"], "clang");
+        assert_eq!(config.binary.objdump.as_deref(), Some("/opt/objdump"));
+        assert_eq!(config.completion.servers["c"].command, "my-clangd");
+        assert_eq!(config.completion.servers["zig"].command, "");
     }
 
     #[test]
@@ -8706,14 +8883,14 @@ mod tests {
         assert!(ws.mouse, "on by default");
         ws.command("mouse").unwrap();
         assert!(!ws.mouse);
-        ws.handle(click(2, 3));
+        ws.handle(click(2, 1));
         assert_eq!(ws.selected, 0);
         ws.command("mouse").unwrap();
-        // Explorer: row 2 is the header, row 3 = a.c, row 4 = b.c.
-        ws.handle(click(2, 4));
+        // Explorer: row 0 is the header, row 1 = a.c, row 2 = b.c.
+        ws.handle(click(2, 2));
         assert_eq!((ws.focus(), ws.selected), (Focus::Explorer, 1));
-        ws.handle(click(2, 3));
-        ws.handle(click(2, 3)); // second click on the selected row opens it
+        ws.handle(click(2, 1));
+        ws.handle(click(2, 1)); // second click on the selected row opens it
         assert_eq!(
             ws.editor().state().path(),
             Some(ws.root.join("a.c").as_path())
@@ -8745,7 +8922,10 @@ mod tests {
         ws.terminal =
             Some(TerminalPane::spawn("/bin/sh", &dir, &BTreeMap::new(), &[], 10, 80).unwrap());
         ws.panel = Panel::Terminal;
-        ws.panel_visible = true;
+        // Collapsed by default: one row of tabs until it is opened or focused.
+        ws.frame().unwrap();
+        assert_eq!(ws.hits.bottom.unwrap().height, 1);
+        ws.drawer_open = true;
         ws.frame().unwrap();
         let bottom = ws.hits.bottom.unwrap();
         ws.handle(click(bottom.x + 3, bottom.y + 2));
@@ -8790,7 +8970,17 @@ mod tests {
             format!(r#"{{"native": {native}}}"#),
         )
         .unwrap();
-        let ws = Workspace::open(&dir, 120, 40).unwrap();
+        let mut ws = Workspace::open(&dir, 120, 40).unwrap();
+        // Projects cannot name programs: install the mock servers as `config.toml` would.
+        let native: serde_json::Value = serde_json::from_str(native).unwrap();
+        if let Some(servers) = native["completion"]["servers"].as_object() {
+            for (language, server) in servers {
+                ws.config.completion.servers.insert(
+                    language.clone(),
+                    serde_json::from_value(server.clone()).unwrap(),
+                );
+            }
+        }
         (ws, dir)
     }
 
@@ -9008,6 +9198,30 @@ mod tests {
         type_keys(&mut ws, "a pri");
         assert_eq!(shown(&ws).first().map(String::as_str), Some("primary"));
         assert!(!ws.popup.as_ref().unwrap().semantic);
+        let _ = fs::remove_file(&log);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typing_past_a_member_completion_request_still_gets_server_items() {
+        let log = std::env::temp_dir().join(format!(
+            "embed-ws-lsp-late-log-{}.jsonl",
+            std::process::id()
+        ));
+        let (mut ws, dir) = completion_workspace(
+            "lsp-late",
+            &[("m.rs", "fn main() {\n    let primary = 1;\n}\n")],
+            &mock_lsp("normal", &log),
+        );
+        ws.open_file(Path::new("m.rs")).unwrap();
+        type_keys(&mut ws, "jopr");
+        tick_until(&mut ws, |ws| ws.popup.as_ref().is_some_and(|p| p.semantic));
+        key(&mut ws, KeyCode::Esc, KeyModifiers::NONE);
+        // "." asks the server; "pr" is typed before its answer is read.
+        type_keys(&mut ws, "ox.pr");
+        tick_until(&mut ws, |ws| ws.popup.as_ref().is_some_and(|p| p.semantic));
+        assert_eq!(shown(&ws), ["println!", "print_ж"]);
+        drop(ws);
         let _ = fs::remove_file(&log);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -9251,6 +9465,41 @@ mod tests {
             };
             ws.handle(Event::Key(key));
         }
+    }
+
+    #[test]
+    fn force_quit_never_drops_unsaved_work_in_other_documents_silently() {
+        let dir = std::env::temp_dir().join(format!("embed-ws-forcequit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "a\n").unwrap();
+        fs::write(dir.join("b.txt"), "b\n").unwrap();
+        let mut ws = Workspace::open(&dir, 120, 40).unwrap();
+        ws.open_file(Path::new("a.txt")).unwrap();
+        type_keys(&mut ws, "ix\x1b");
+        ws.open_file(Path::new("b.txt")).unwrap();
+        type_keys(&mut ws, "iy\x1b:q!\r");
+        assert!(!ws.is_closed());
+        assert!(matches!(ws.dialog, Some(Dialog::Confirm { .. })));
+        type_keys(&mut ws, "\x1b");
+        assert!(!ws.is_closed() && ws.dialog.is_none());
+        assert_eq!(
+            ws.documents
+                .iter()
+                .filter(|d| d.editor().state().is_modified())
+                .count(),
+            2
+        );
+        type_keys(&mut ws, ":q!\ry");
+        assert!(ws.is_closed());
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "a\n");
+
+        // With nothing else to lose, `:q!` still quits at once.
+        let mut ws = Workspace::open(&dir, 120, 40).unwrap();
+        ws.open_file(Path::new("a.txt")).unwrap();
+        type_keys(&mut ws, "ix\x1b:q!\r");
+        assert!(ws.is_closed());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -9584,7 +9833,7 @@ mod tests {
         let src = "program main\n  implicit none\n  real :: x = 20\n  print *, result\nend program main\n";
         fs::write(dir.join("main.f90"), src).unwrap();
 
-        let mut ws = Workspace::open(&dir, 140, 32).unwrap();
+        let mut ws = Workspace::open(&dir, 130, 32).unwrap();
         ws.open_file(Path::new("main.f90")).unwrap();
         // Feed real gfortran multi-line error on indented line 4 (where gutter & leading spaces coalesce).
         for line in [
@@ -9638,7 +9887,7 @@ mod tests {
         );
 
         // Status bar shows badge `1E 1W` while keeping workspace notifications intact,
-        // and moving cursor to line 4 shows the full error message on the editor's bottom row.
+        // and moving cursor to line 4 shows the full error message on the status line.
         ws.goto_line(4).unwrap();
         let status = ws.status_line();
         assert!(status.contains("1E 1W"), "expected badge: {status}");
@@ -9652,7 +9901,7 @@ mod tests {
             rows2
                 .iter()
                 .any(|r| r.contains("E: Symbol 'result' at (1) has no IMPLICIT type")),
-            "expected full cursor diagnostic on editor bottom row: {rows2:?}"
+            "expected full cursor diagnostic on the status line: {rows2:?}"
         );
 
         // PROBLEMS panel includes both build and LSP diagnostics.

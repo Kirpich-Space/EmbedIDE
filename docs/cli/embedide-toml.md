@@ -46,7 +46,7 @@ cargo_profile = "release"
 flags = ["-O1", "-g", "-fsanitize=address"]
 toolchain = { c = "clang" }
 
-[env]                         # for builds and `embed terminal`; LD_*, DYLD_*, PATH, SHELL, IFS, BASH_ENV, ENV, COMPILER_PATH, GCC_EXEC_PREFIX are refused
+[env]                         # for builds, tasks and `embed terminal`; see "Environment variables" below
 SDK_ROOT = "/opt/vendor sdk"
 
 [ai]
@@ -57,6 +57,18 @@ openocd_interface = "stlink"
 openocd_target = "stm32f4x"
 gdb = "arm-none-eabi-gdb"
 ```
+
+## Environment variables
+
+`[env]` and `[tasks.<name>.env]` follow the same rules as `environment` in `embedide.json`:
+
+- `LD_*`, `DYLD_*`, `PATH`, `SHELL`, `IFS`, `BASH_ENV`, `ENV`, `COMPILER_PATH` and
+  `GCC_EXEC_PREFIX` are errors: the manifest is not loaded.
+- Variables that choose which code runs are ignored and reported: compilers and flags passed through
+  the environment (`CC`, `CXX`, `MAKEFLAGS`, `RUSTFLAGS`, …), `CARGO_*`, `GIT_*`, `PYTHON*`,
+  `NODE_*`, `HOME`, `XDG_*`, pagers and editors. Set them in your shell, or choose compilers under
+  `[toolchain]` and flags under `[build]` / `[profiles.<name>]`.
+- Everything else is passed on unchanged.
 
 ## Build systems
 

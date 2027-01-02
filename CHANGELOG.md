@@ -1,18 +1,80 @@
 # Changelog
 
-## `embed` 0.3.0 — 2026-12-27
+## `embed` 0.3.0 — 2027-01-02
+
+### Interface
+- New default theme **obsidian-amber**: no bright separators or filled headers, no green or teal; the only
+  filled element is the mode badge.
+- One status line replaces the top bar and the editor footer. Tabs sit above the editor only.
+- The bottom drawer starts collapsed to one row; builds, panel commands and F4 open it, Esc collapses it.
+- Explorer: plain `▸`/`▾` tree, dot files hidden until `.`. **Behaviour change:** they were shown before.
+- New `[ui]` section in `config.toml` (theme, transparency, ASCII glyphs, dot files, colour overrides);
+  older binaries reject a file that contains it.
+
+### Security
+- **Projects no longer choose programs to run.** Language server commands, `native.tools`,
+  `native.binary.objdump`/`llvm_objdump` and code-selecting `native.environment` variables in
+  `embedide.json` / `embedide.local.json` are ignored. **Action needed:** move such settings to `[native]`
+  in your `config.toml`.
+- `embedide.toml` `[env]` and task `env` follow the same rules: code-selecting variables (`CC`, `RUSTFLAGS`,
+  `MAKEFLAGS`, `PYTHON*`, `HOME`, …) are ignored and reported. **Action needed:** set them in your shell, or
+  use `[toolchain]` and build flags.
+- The R language server starts with `--vanilla`; a GDB remote target starting with `|` is refused.
+- Live checks run Python with `-I` outside the project, in a private (`0700`) unique temporary directory;
+  `install.sh` uses `mktemp` for everything it downloads.
+- Agent approval rules: comments and line continuations are parsed, read commands and variable
+  assignments use allowlists, interpreters ask first, and expansions, `>&file` and symlink chains can no
+  longer leave the workspace. Expect more approval prompts.
+- Control and bidirectional characters in agent text and approval prompts are shown as escapes.
+- `embed clean` never claims a directory that existed before the build, and refuses a native output
+  directory holding anything but profile outputs (remove such a directory yourself once).
+- **Agent mode no longer obeys the project's agent configuration.** `.claude/` settings, `.mcp.json` and
+  `.codex/` could run hooks and MCP servers, redirect API requests and skip approval or the sandbox.
+  Claude Code now starts with `--setting-sources user`, Codex with `--ignore-rules` and an untrusted
+  project; a CLI without these options is refused on such projects. **Behaviour change:** project
+  settings, commands and skills of the CLIs are no longer loaded; the root `CLAUDE.md` / `AGENTS.md` is
+  passed on as untrusted notes.
+- Patterns are checked against the files they match; symlink, compiler/runner override, hardware,
+  install and agent-configuration cases now ask. "Allow similar" is much narrower and says what it
+  remembers.
+- `/cancel` and the end of a turn also stop background processes that left the CLI's process group;
+  SIGTERM/SIGHUP stop `embed ai agent` cleanly.
+- All provider key variables are removed from agent and `/fix` processes; an API-key login is refused
+  before the task is sent.
+- `/revert` handles symbolic links and permissions and never writes through a directory that became a
+  link.
 
 ### Added
 - **Full interactive LSP workflow (non-blocking, graceful offline fallback):** added `definition` (`gd` / `F12`, `Location` & `LocationLink`), `jump_back` (`Ctrl+O`), `hover` (`K` floating card), `references` (`gr` / `Shift+F12`), `rename_symbol` (`Shift+F6` / `:rename_symbol`, `changes` & `documentChanges` applied bottom-to-top atomically inside workspace boundaries with undoable open buffers), `signatureHelp` (triggered on `(` / `,`), `cancel_latest` (`$/cancelRequest`), buffered early startup diagnostics during `Initializing`, proper `workspace/applyEdit` reply (`{"applied": false}`), expanded `LSP_LANGUAGES` to `rust`, `c`, `cpp`, `zig`, `python`, `go`, `fortran`, `r`, default servers for Python (`pyright-langserver`/`basedpyright-langserver`/`pylsp`) and Go (`gopls`), auto-start on `open_file`, and `embed doctor` versioned `clangd` discovery.
 - **Unified, ranked autocomplete & snippets:** unified `CandidateSource` ranking (`Lsp` > `Project` > `Buffer` > `Snippet` > `Keyword`), scored fuzzy matching (boundary, `HTTPServer` acronyms, gap penalty), overlap-aware `replacement_start()` fixing prefix duplication (`@@import`, `std::std::vector`, `is.is.na`), `expand_snippet()` with `$0`/`$1` cursor positioning inside the same Insert undo group (`Editor::replace_keep_group`), documentation/signature preview pane in the completion popup, colored kind badges, `ProjectIndex` symbol integration, C/Go/Makefile/Assembly/LinkerScript catalogs & snippets, `doc_rev` stale-response guard, and `Ctrl+E` dismiss keeping Insert mode.
-- **Richer professional TUI (Carbon Max / Bone Max, `#C8562A`):** branded `EmbedIDE 0.3.0` top bar (`Surface::Brand`) with build status, LSP status badge and `NE NW` counts; stable non-rotating clickable tab strip (`>name`, `*`, `×`, duplicate parent disambiguation, `[BIN]`); canonical `Desige/embedide-palette.json` palette tokens (`Surface::{Default, Panel, Raised, Selection, Brand, ActiveLine}`, WCAG-checked contrast, syntax foreground preserved on tinted selection); 3-digit `│` gutter with active-line number/tint, optional relative line numbers (`:set rnu` / `:set nornu`), matching bracket highlights (`%`), inline search match highlights (`[i/N]`), `«`/`»` horizontal overflow cues inside fixed width, clickable bottom panel tabs (`PROBLEMS(N)`..`HELP`), styled global status bar (colored mode pill, Visual byte count, EOL, indent, LSP status, `NE NW`, `auto-save`), DEC Mode 2026 synchronized output, attribute & cursor-shape deduplication, and `std::panic::set_hook` terminal restoration.
-- **Editor & Vim enhancements:** matching bracket (`%`), `f`/`F`/`t`/`T` character find motions, `dG`/`yG`/`cG`/`dgg`/`ygg`/`cgg`/`d%`/`df`/`dt`, `D`/`C`/`Y`/`J`, Visual `>`/`<`/`o`/`p`/`P`, `:s/find/replace/[g]` & `:%s/find/replace/[g]`, optional auto-pairs (`:set autopairs` / `:set noautopairs`, skip-over closers, smart backspace, Rust lifetime guard), pure-Rust fallback project search when `rg` is absent, fuzzy `Ctrl+K` palette matching command IDs + live shortcut hints + recursive workspace-wide `Ctrl+P` (`file:`) search + paste support in dialogs, Explorer keys (`n`/`N`/`R`/`d`/`Delete`/`.`), and `[keys]` merging from `config.toml`.
+- **Richer terminal UI** (look described under *Interface*): stable clickable tab strip (`×`, duplicate
+  parent disambiguation, `[BIN]`), line-number gutter with active-line tint and optional relative numbers
+  (`:set rnu` / `:set nornu`), matching bracket highlights, inline search match highlights (`[i/N]`),
+  `«`/`»` horizontal overflow cues, clickable bottom panel tabs, Visual byte count, DEC Mode 2026
+  synchronized output, attribute and cursor-shape deduplication, and terminal restoration on panic.
+- **Editor & Vim enhancements:** matching bracket (`%`), `f`/`F`/`t`/`T` character find motions, `dG`/`yG`/`cG`/`dgg`/`ygg`/`cgg`/`d%`/`df`/`dt`, `D`/`C`/`Y`/`J`, Visual `>`/`<`/`o`/`p`/`P`, `:s/find/replace/[g]` & `:%s/find/replace/[g]`, auto-pairs (on by default; `:set noautopairs` turns them off, skip-over closers, smart backspace, Rust lifetime guard), pure-Rust fallback project search when `rg` is absent, fuzzy `Ctrl+K` palette matching command IDs + live shortcut hints + recursive workspace-wide `Ctrl+P` (`file:`) search + paste support in dialogs, Explorer keys (`n`/`N`/`R`/`d`/`Delete`/`.`), and `[keys]` merging from `config.toml`.
 - **Embedded & diagnostic upgrades:** wired `embedide.toml [debug]` (`Manifest::debug_settings()`) and added `debug_qemu` with explicit simulation confirmation dialog; ANSI-stripping & `-W...` warning flag extraction, human multi-line `rustc`, Go (`gofmt -e` in `livecheck`), Python tracebacks, GNU/BSD `make` with `Entering`/`Leaving directory` tracking, `ld`/`ld.lld` `referenced by` mapping, separate `[Parser; 2]` for build `stdout`/`stderr`, `"fatal error"` counting, NASM `-f elf32`/`elf64` target awareness, and NetBSD/OpenBSD/Hurd `/dev/` serial fallback enumeration.
 - **Language highlighting fixes:** added first-class `Go`, `Makefile`, and `LinkerScript` lexers, case-insensitive extension detection + `.inc`, C++11 multiline raw strings, Rust `r#` raw identifiers & inner strings in attributes, Fortran fixed-form `C`/`c`/`D`/`d` comments, `d-3` exponents & BOZ literals, Zig mid-line `\\` & `@"..."`, Python `""""` & dotted decorators, R dotted identifiers, dialect-aware NASM/GAS highlighting, Shell `"$(cmd)"`, and TOML nested array fixes.
+
+### Changed
+- `Cargo.lock`: `serde` 1.0.230 (1.0.229 was yanked), `serde_json` 1.0.158, `url` 2.5.9, `rustix` 1.1.6;
+  new dependency `tempfile`.
+- The release workflow runs the workspace tests for each target before building the archive.
+- `SECURITY.md` describes the current trust model and its limits.
 
 ### Fixed
 - **Editor & TUI defects:** fixed downward Visual UTF-8 indent crash, `v` on empty line consuming `\n`, `cc` losing leading indentation, `diw` crossing newlines, `b` skipping empty lines, standalone `\r` normalization (preserving literal `\r\n` paste), umask-respecting new-file mode + `hard_link` fallback, `binview::clip` display-cell clipping, `BinaryView` mouse wheel/click, `F6`/`Ctrl+]` focus ring skipping hidden panels and honoring `Focus::Terminal`, `F4`/`Shift+F4` with `Panel::Terminal`, `Ctrl+W` dirty-binary guard on last tab, `ghost_text` ordering after `annotate_diagnostics`, `ActiveLine` padding hiding inline diagnostics, `HISTORY` badge visibility in 80-column Terminal scrollback, `Help`/`Settings`/`Tools` inverted wheel scrolling, editor wheel preserving cursor column, editor click-drag Visual selection, popup click-through, `Problems` click/double-click/wheel, eager `TerminalPane` resize, `guard.rs::set_mouse` state ordering, `unknown_key_commands` false positives, and POSIX/BSD/GNU `Makefile` `CC`/`CXX`/`FC =` overriding GNU `make` built-in `f77`/`g++` defaults.
 - **Cross-platform & GNU/Hurd honesty:** expanded `embedide-toolchains` host detection (`x86_64-gnu`/`i686-gnu`) and per-family package hints (`pacman`, `apt`, `dnf`, `xbps`, `apk`, `pkg`, `pkgin`, `pkg_add`). Native GNU/Hurd compilation remains `unsupported` pending upstream `serialport 4.10.1`, `nix 0.26.4`, and `serial2 0.2.39` (via `portable-pty 0.9.0`).
+- Agent turns no longer hang when a finished CLI leaves a process holding its output; `/fix` keeps the
+  changes reviewable when it is cancelled during a later check; a task that changes nothing keeps the
+  previous review.
+- `ls *.c` is allowed under `read-only`.
+- Completion: a language-server answer that arrived after you had typed on was dropped and the server was
+  never asked again (typical for rust-analyzer right after `.`); it is now asked for the current text.
+- Narrow terminals: a long status hint no longer hides which panel has the keyboard.
+- `scripts/check-embed-pty.py` matches the 0.3.0 interface again.
+- `:q!` no longer quits the IDE and silently drops unsaved changes in other documents; it asks first.
+- The ELF reader no longer copies a 64 KiB page on every cached read.
 
 ## `embed` 0.2.0-alpha.2 — 2026-11-26
 

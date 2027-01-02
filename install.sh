@@ -32,19 +32,22 @@ fi
 command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required"
 command -v tar >/dev/null 2>&1 || fail "tar is required"
 
+# One private scratch directory for everything downloaded, removed however the script ends.
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 if [ -z "$TAG" ]; then
   # `latest` ignores pre-releases, so resolve the newest tag from the releases page.
-  get "https://api.github.com/repos/$REPO/releases" "${TMPDIR:-/tmp}/embed-releases.$$" 2>/dev/null \
+  get "https://api.github.com/repos/$REPO/releases" "$WORK/releases.json" 2>/dev/null \
     || fail "cannot list releases (pass a tag: sh install.sh v0.1.0-alpha.2)"
-  TAG="$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "${TMPDIR:-/tmp}/embed-releases.$$" | head -n 1)"
-  rm -f "${TMPDIR:-/tmp}/embed-releases.$$"
+  TAG="$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "$WORK/releases.json" | head -n 1)"
   [ -n "$TAG" ] || fail "no release found"
 fi
 VERSION="${TAG#v}"
 NAME="embed-$VERSION-x86_64-unknown-linux-musl"
 
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT INT TERM
 echo "Downloading $NAME.tar.gz ($TAG)..."
 get "$BASE/download/$TAG/$NAME.tar.gz" "$WORK/$NAME.tar.gz" || fail "download failed"
 get "$BASE/download/$TAG/SHA256SUMS" "$WORK/SHA256SUMS" || fail "checksum download failed"

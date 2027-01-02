@@ -14,6 +14,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
+    rc::Rc,
 };
 
 /// Headers and tables larger than this are not read.
@@ -368,14 +369,15 @@ impl Source for Slice<'_> {
 struct FileSource {
     file: RefCell<File>,
     len: u64,
-    pages: RefCell<HashMap<u64, Vec<u8>>>,
+    pages: RefCell<HashMap<u64, Rc<[u8]>>>,
 }
 
 impl FileSource {
     const PAGE: u64 = 64 * 1024;
-    fn page(&self, index: u64) -> Option<Vec<u8>> {
+    /// Shared with the cache, so a hit does not copy the page.
+    fn page(&self, index: u64) -> Option<Rc<[u8]>> {
         if let Some(p) = self.pages.borrow().get(&index) {
-            return Some(p.clone());
+            return Some(Rc::clone(p));
         }
         let start = index * Self::PAGE;
         let size = Self::PAGE.min(self.len.checked_sub(start)?) as usize;
@@ -383,11 +385,12 @@ impl FileSource {
         let mut file = self.file.borrow_mut();
         file.seek(SeekFrom::Start(start)).ok()?;
         file.read_exact(&mut data).ok()?;
+        let data: Rc<[u8]> = data.into();
         let mut pages = self.pages.borrow_mut();
         if pages.len() >= 1024 {
             pages.clear();
         }
-        pages.insert(index, data.clone());
+        pages.insert(index, Rc::clone(&data));
         Some(data)
     }
 }
@@ -933,5 +936,35 @@ impl Elf {
         self.symbols
             .iter()
             .find(|s| s.name == name && s.section != 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_pages_are_shared_with_the_cache_and_reads_cross_page_borders() {
+        let path = std::env::temp_dir().join(format!("embedide-elf-pages-{}", std::process::id()));
+        let data: Vec<u8> = (0..FileSource::PAGE as usize + 16)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        std::fs::write(&path, &data).unwrap();
+        let source = FileSource {
+            file: RefCell::new(File::open(&path).unwrap()),
+            len: data.len() as u64,
+            pages: RefCell::new(HashMap::new()),
+        };
+        let mut buf = [0; 8];
+        let at = FileSource::PAGE as usize - 4;
+        assert!(source.read_at(at as u64, &mut buf));
+        assert_eq!(buf, data[at..at + 8]);
+        assert!(Rc::ptr_eq(
+            &source.page(0).unwrap(),
+            &source.page(0).unwrap()
+        ));
+        assert_eq!(source.page(1).unwrap().len(), 16);
+        assert!(!source.read_at(data.len() as u64 - 4, &mut buf));
+        std::fs::remove_file(&path).unwrap();
     }
 }

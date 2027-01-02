@@ -442,6 +442,8 @@ impl DebugSession {
         }
         if mode != "local"
             && (config.remote.trim().is_empty()
+                // GDB runs `target remote |command` through a shell.
+                || config.remote.trim().starts_with('|')
                 || config
                     .remote
                     .chars()

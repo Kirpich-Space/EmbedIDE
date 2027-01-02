@@ -3,7 +3,7 @@
 Это исторический отчёт первоначального аудита. Актуальные результаты Rust
 compilation/tests/benchmarks: [editor-engine.md](editor-engine.md).
 
-Дата: 2026-10-15. Репозиторий: `/home/kirpich/project/EmbedIDE`.
+Дата: 2026-10-15. Репозиторий: `/path/to/EmbedIDE`.
 
 ## Обнаружено
 

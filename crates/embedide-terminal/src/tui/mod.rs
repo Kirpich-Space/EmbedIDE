@@ -1,6 +1,7 @@
 //! Full-screen terminal adapter. All modal interpretation and file I/O stay in Editor.
 pub mod assistant;
 pub mod binview;
+mod chrome;
 mod guard;
 pub mod layout;
 pub(crate) mod livecheck;

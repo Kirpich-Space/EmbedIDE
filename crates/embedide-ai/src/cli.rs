@@ -57,6 +57,23 @@ const PARENT_SESSION_VARS: [&str; 11] = [
     "CLAUDE_PID",
     "CLAUDE_JOB_DIR",
 ];
+/// Provider credentials. A CLI never inherits another provider's key, and its own only with
+/// `ai.cli.allow_api_key`.
+const KEY_VARS: [&str; 8] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "MOONSHOT_API_KEY",
+    "XAI_API_KEY",
+];
+/// Set in every child so that processes it starts can be found again, even after they left its
+/// process group or lost their parent.
+const TREE_MARKER: &str = "EMBEDIDE_PROCESS_TREE";
+/// Time allowed for a pipe to close after its process tree was stopped.
+const DRAIN: Duration = Duration::from_secs(2);
 /// Time allowed for `--version`, `--help` and login-status probes.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Probe output kept.
@@ -161,6 +178,8 @@ pub struct Caps {
     pub no_tools: bool,
     /// Sessions are not saved (`--no-session-persistence`, `--ephemeral`).
     pub ephemeral: bool,
+    /// Project settings can be left out (`--setting-sources`, Claude Code).
+    pub user_settings_only: bool,
 }
 
 impl Caps {
@@ -174,6 +193,7 @@ impl Caps {
                 partial: has("--include-partial-messages"),
                 no_tools: has("--tools "),
                 ephemeral: has("--no-session-persistence"),
+                user_settings_only: has("--setting-sources"),
             },
             CliKind::Codex => Self {
                 headless: has("--sandbox"),
@@ -181,6 +201,7 @@ impl Caps {
                 partial: false,
                 no_tools: false,
                 ephemeral: has("--ephemeral"),
+                user_settings_only: false,
             },
             CliKind::Antigravity => Self {
                 headless: has("--print"),
@@ -188,6 +209,7 @@ impl Caps {
                 partial: false,
                 no_tools: has("--disable-slash-commands"),
                 ephemeral: false,
+                user_settings_only: false,
             },
         }
     }
@@ -304,11 +326,12 @@ pub(crate) fn command(kind: CliKind, program: &Path, settings: &CliConfig) -> Co
     for var in PARENT_SESSION_VARS {
         cmd.env_remove(var);
     }
-    if !settings.allow_api_key {
-        for var in kind.key_vars() {
-            cmd.env_remove(var);
-        }
-    }
+    let keep: &[&str] = if settings.allow_api_key {
+        kind.key_vars()
+    } else {
+        &[]
+    };
+    scrub_keys(&mut cmd, keep);
     cmd.env("NO_COLOR", "1");
     #[cfg(unix)]
     {
@@ -318,48 +341,187 @@ pub(crate) fn command(kind: CliKind, program: &Path, settings: &CliConfig) -> Co
     cmd
 }
 
-/// Stop the child's whole process group and reap it.
+/// Remove provider credentials from a child's environment, except `keep`.
+pub(crate) fn scrub_keys(cmd: &mut Command, keep: &[&str]) {
+    for var in KEY_VARS.iter().filter(|v| !keep.contains(v)) {
+        cmd.env_remove(var);
+    }
+}
+
+/// Markers of the children started by [`spawn`] and not yet stopped.
+fn markers() -> &'static Mutex<HashMap<u32, String>> {
+    static MARKERS: OnceLock<Mutex<HashMap<u32, String>>> = OnceLock::new();
+    MARKERS.get_or_init(Default::default)
+}
+
+/// One process as `(pid, parent, carries the marker)`.
+type Process = (i32, i32, bool);
+
+/// All processes, from `/proc` (Linux).
+fn proc_table(marker: &[u8]) -> Option<Vec<Process>> {
+    std::fs::metadata("/proc/self/environ").ok()?;
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
+            continue;
+        };
+        // `pid (name) state ppid …`; the name may contain spaces and parentheses.
+        let stat = String::from_utf8_lossy(&stat);
+        let Some(ppid) = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1)?.parse().ok())
+        else {
+            continue;
+        };
+        let marked = std::fs::read(entry.path().join("environ"))
+            .is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == marker));
+        out.push((pid, ppid, marked));
+    }
+    Some(out)
+}
+
+/// All processes, from `ps` (FreeBSD and other systems without `/proc`).
+fn ps_table(marker: &str) -> Vec<Process> {
+    let Ok(out) = Command::new("ps")
+        .args(["axeww", "-o", "pid=", "-o", "ppid=", "-o", "command="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid = words.next()?.parse().ok()?;
+            let ppid = words.next()?.parse().ok()?;
+            Some((pid, ppid, words.any(|w| w == marker)))
+        })
+        .collect()
+}
+
+/// The processes belonging to the tree rooted at `root`: its descendants and everything that
+/// inherited `marker`. Never this process.
+fn tree(table: &[Process], root: i32) -> Vec<i32> {
+    let mut found: Vec<i32> = table.iter().filter(|p| p.2).map(|p| p.0).collect();
+    found.push(root);
+    let mut next = 0;
+    while next < found.len() {
+        let parent = found[next];
+        for (pid, ppid, _) in table {
+            if *ppid == parent && !found.contains(pid) {
+                found.push(*pid);
+            }
+        }
+        next += 1;
+    }
+    let own = i32::try_from(std::process::id()).unwrap_or(0);
+    found.retain(|pid| *pid != root && *pid != own && *pid > 1);
+    found
+}
+
+#[cfg(unix)]
+fn descendants(root: i32, marker: Option<&str>) -> Vec<i32> {
+    let variable = format!("{TREE_MARKER}={}", marker.unwrap_or("-"));
+    let table = proc_table(variable.as_bytes()).unwrap_or_else(|| ps_table(&variable));
+    tree(&table, root)
+}
+
+/// Stop the child and every process it started (also those in their own sessions, as the
+/// commands of an agent CLI are), then reap it.
 pub(crate) fn stop(child: &mut Child) {
     #[cfg(unix)]
     {
         use nix::{
-            sys::signal::{killpg, Signal},
+            sys::signal::{kill, killpg, Signal},
             unistd::Pid,
         };
+        let marker = markers()
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&child.id()));
         if let Ok(pid) = i32::try_from(child.id()) {
-            if matches!(child.try_wait(), Ok(None)) {
+            let running = matches!(child.try_wait(), Ok(None));
+            // Found before signalling: a dying parent would hide its children.
+            let mut others = descendants(pid, marker.as_deref());
+            let signal = |pids: &[i32], signal: Signal| {
+                for p in pids {
+                    let _ = kill(Pid::from_raw(*p), signal);
+                }
+            };
+            if running {
                 let _ = killpg(Pid::from_raw(pid), Signal::SIGTERM);
+            }
+            signal(&others, Signal::SIGTERM);
+            if running || !others.is_empty() {
                 let deadline = Instant::now() + Duration::from_millis(500);
-                while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+                while Instant::now() < deadline
+                    && (matches!(child.try_wait(), Ok(None))
+                        || others.iter().any(|p| kill(Pid::from_raw(*p), None).is_ok()))
+                {
                     thread::sleep(Duration::from_millis(10));
                 }
             }
             // Always: a launcher (codex.js) may exit while the real CLI in
             // its group is still shutting down "gracefully".
-            let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
+            for _ in 0..3 {
+                others.extend(descendants(pid, marker.as_deref()));
+                others.sort_unstable();
+                others.dedup();
+                others.retain(|p| kill(Pid::from_raw(*p), None).is_ok());
+                let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
+                if others.is_empty() {
+                    break;
+                }
+                signal(&others, Signal::SIGKILL);
+                thread::sleep(Duration::from_millis(20));
+            }
         }
     }
     let _ = child.kill();
     let _ = child.wait();
 }
 
+/// Output being read on a thread, see [`collect`].
+pub(crate) struct Collector {
+    kept: std::sync::Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl Collector {
+    /// What was read once the pipe closed, or after a short wait if something still holds it.
+    pub(crate) fn join(self) -> std::result::Result<Vec<u8>, ()> {
+        let _ = self.done.recv_timeout(DRAIN);
+        self.kept.lock().map(|k| k.clone()).map_err(|_| ())
+    }
+}
+
 /// Read up to `limit` bytes on a thread; the rest is drained and dropped.
-pub(crate) fn collect(
-    mut reader: impl Read + Send + 'static,
-    limit: usize,
-) -> thread::JoinHandle<Vec<u8>> {
+pub(crate) fn collect(mut reader: impl Read + Send + 'static, limit: usize) -> Collector {
+    let kept = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let (tx, done) = mpsc::channel();
+    let shared = kept.clone();
     thread::spawn(move || {
-        let mut kept = Vec::new();
         let mut buf = [0u8; 8192];
         while let Ok(n) = reader.read(&mut buf) {
             if n == 0 {
                 break;
             }
+            let Ok(mut kept) = shared.lock() else { break };
             let room = limit.saturating_sub(kept.len());
             kept.extend_from_slice(&buf[..n.min(room)]);
         }
-        kept
-    })
+        let _ = tx.send(());
+    });
+    Collector { kept, done }
 }
 
 /// Run a short probe command with a time limit.
@@ -426,6 +588,13 @@ pub fn caps(kind: CliKind, program: &Path, settings: &CliConfig) -> Caps {
 /// Spawn, retrying briefly when the executable was just written
 /// (ETXTBSY: another thread's fork still held it open for writing).
 pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let marker = format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    cmd.env(TREE_MARKER, &marker);
     let mut attempts = 0;
     loop {
         match cmd.spawn() {
@@ -433,7 +602,12 @@ pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
                 attempts += 1;
                 thread::sleep(Duration::from_millis(10));
             }
-            other => return other,
+            other => {
+                if let (Ok(child), Ok(mut markers)) = (&other, markers().lock()) {
+                    markers.insert(child.id(), marker);
+                }
+                return other;
+            }
         }
     }
 }
@@ -579,6 +753,31 @@ pub fn redact(text: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Characters that act on a terminal instead of being shown: controls other than newline and tab,
+/// and the Unicode bidirectional marks that reorder what the reader sees.
+pub fn is_hidden_control(ch: char) -> bool {
+    (ch.is_control() && ch != '\n' && ch != '\t')
+        || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// `text` with every [`is_hidden_control`] character spelled out (`\x1b`, `\r`, `\u{202e}`), so
+/// that what the user reads, above all in an approval prompt, is what is really there.
+pub fn escape_terminal(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(is_hidden_control) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        match ch {
+            '\r' => out.push_str("\\r"),
+            c if !is_hidden_control(c) => out.push(c),
+            c if c.is_ascii() => out.push_str(&format!("\\x{:02x}", u32::from(c))),
+            c => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+        }
+    }
+    out.into()
 }
 
 /// Model output without terminal control sequences (a reply must never
@@ -868,6 +1067,9 @@ impl CliBackend {
                 }
                 if caps.no_tools {
                     args.extend(["--tools".into(), String::new()]);
+                }
+                if caps.user_settings_only {
+                    args.extend(["--setting-sources".into(), "user".into()]);
                 }
                 if caps.ephemeral {
                     args.push("--no-session-persistence".into());
@@ -1172,5 +1374,23 @@ impl Backend for CliBackend {
             "{} chooses its own default model; pass one it accepts with /model <id> (EmbedIDE does not list them)",
             self.kind.name()
         )))
+    }
+}
+
+#[cfg(test)]
+mod escape_tests {
+    use super::escape_terminal;
+
+    #[test]
+    fn control_and_bidi_characters_are_shown_not_removed() {
+        assert_eq!(
+            escape_terminal("rm\x1b[2K\r ls \u{202e}cod.exe\u{2069}\u{9b}\x00\x7f"),
+            "rm\\x1b[2K\\r ls \\u{202e}cod.exe\\u{2069}\\u{9b}\\x00\\x7f"
+        );
+        let plain = "line\n\tпривет";
+        assert!(matches!(
+            escape_terminal(plain),
+            std::borrow::Cow::Borrowed(p) if p == plain
+        ));
     }
 }

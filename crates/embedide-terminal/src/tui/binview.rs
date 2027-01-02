@@ -765,6 +765,16 @@ impl BinaryView {
 
     /// One status line (mode, size, cursor, changes).
     pub fn status(&self) -> String {
+        format!("{} | {}", self.summary(), self.message)
+    }
+
+    /// The latest result of a binary-view action.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Mode, file, size and offset.
+    pub fn summary(&self) -> String {
         let name = self
             .file
             .path()
@@ -783,10 +793,9 @@ impl BinaryView {
             String::new()
         };
         format!(
-            "{mode} | {name}{changed} | {} bytes | offset 0x{:x} | {}",
+            "{mode} | {name}{changed} | {} bytes | offset 0x{:x}",
             self.file.len(),
-            self.cursor,
-            self.message
+            self.cursor
         )
     }
 

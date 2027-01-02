@@ -237,7 +237,7 @@ impl Popup {
         } else {
             "words (local, no types)".into()
         };
-        let footer = format!(" {tag} · {} · ↑↓ Tab/Enter Ctrl+E", self.shown.len());
+        let count = self.shown.len();
         let mut width = 2 + label_w + 1 + kind_w + if detail_w > 0 { 1 + detail_w } else { 0 } + 1;
         width = width.max(28).max(tag.width() + 2).min(max_width);
         let kind_paint = |kind: &str| -> Paint {
@@ -340,7 +340,17 @@ impl Popup {
         }
         let mut frow = Row::default();
         frow.push_surface(
-            &fit(&footer, width),
+            &fit(
+                &[
+                    format!(" {tag} · {count} · ↑↓ Tab/Enter Ctrl+E"),
+                    format!(" {tag} · {count} · Tab/Enter"),
+                    format!(" {tag} · {count}"),
+                ]
+                .into_iter()
+                .find(|f| UnicodeWidthStr::width(f.as_str()) <= width)
+                .unwrap_or_else(|| tag.clone()),
+                width,
+            ),
             Surface::Panel,
             Some(Role::Accent.into()),
             false,

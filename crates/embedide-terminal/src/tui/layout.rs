@@ -560,6 +560,12 @@ pub struct ComposeOptions<'a> {
     pub search_info: Option<(usize, usize)>,
     /// Whether to show a crisp `│` gutter divider.
     pub gutter_divider: bool,
+    /// Draw no status or command line: the host has its own.
+    pub no_footer: bool,
+    /// Leave rows past the end of the document empty instead of `~`.
+    pub blank_past_end: bool,
+    /// ASCII gutter divider and overflow markers.
+    pub ascii: bool,
 }
 
 /// Exact gutter cell width matching [`compose_with`] so mouse hit-testing never drifts.
@@ -594,7 +600,13 @@ pub fn compose_with(
 ) -> Result<Frame, FrontendError> {
     let width = usize::from(size.0.min(1024)).saturating_sub(1);
     let height = usize::from(size.1.min(256));
-    let footer_rows = if opts.compact_footer { 1 } else { 2 };
+    let footer_rows = if opts.no_footer {
+        0
+    } else if opts.compact_footer {
+        1
+    } else {
+        2
+    };
     let body = height.saturating_sub(footer_rows);
     let state = editor.state();
     let pos = state.position()?;
@@ -633,15 +645,15 @@ pub fn compose_with(
                     row + 1
                 };
                 let (num_role, bold) = if is_active {
-                    (Role::Accent, true)
+                    (Role::LineNumberActive, true)
                 } else {
-                    (Role::Muted, false)
+                    (Role::LineNumber, false)
                 };
                 if opts.gutter_divider {
                     let (div, div_role) = if opts.compact_footer && left > 0 {
-                        ("« ", Role::Accent)
+                        (if opts.ascii { "< " } else { "« " }, Role::Accent)
                     } else {
-                        ("│ ", Role::Muted)
+                        (if opts.ascii { "| " } else { "│ " }, Role::Border)
                     };
                     painted.push_surface(
                         &format!(" {:>digits$}", shown_num),
@@ -710,14 +722,14 @@ pub fn compose_with(
             )?;
             if overflow_right {
                 painted.push_surface(
-                    "»",
-                    Surface::Raised,
+                    if opts.ascii { ">" } else { "»" },
+                    row_surface,
                     Some(Role::Accent.into()),
                     false,
                     false,
                 );
             }
-        } else if width > 0 {
+        } else if width > 0 && !opts.blank_past_end {
             painted.push_styled("~", false, Some(Role::Muted.into()));
         }
         rows.push(painted);
@@ -748,7 +760,9 @@ pub fn compose_with(
         pos.scalar_column + 1,
         search_tag
     );
-    if opts.compact_footer {
+    if opts.no_footer {
+        // The host draws the command line and the status.
+    } else if opts.compact_footer {
         if height > 0 {
             if let Some(prompt) = editor.input().command_prompt() {
                 let text = format!("{prompt}{}", editor.input().command_text().unwrap_or(""));

@@ -232,7 +232,8 @@ pub struct TaskConfig {
 pub struct NativeConfig {
     /// Schema version, currently 1.
     pub version: u32,
-    /// dark (default: terminal colours, grey bars), light or mono (inverse video only).
+    /// dark (default: the `obsidian-amber` theme, which may also be named), light or mono
+    /// (inverse video only). `[ui] theme` in config.toml overrides it.
     pub theme: String,
     /// Tab display width, 1..=16.
     pub tab_width: usize,
@@ -320,9 +321,19 @@ fn merge(base: &mut serde_json::Value, overlay: serde_json::Value) {
         *base = overlay;
     }
 }
+
 impl NativeConfig {
-    /// Load local-only files; never modifies unknown project metadata.
+    /// Load local-only files; never modifies unknown project metadata. Settings that name
+    /// programs to run are dropped, see [`NativeConfig::load_reporting`].
     pub fn load(root: &Path) -> Result<Self> {
+        Ok(Self::load_reporting(root)?.0)
+    }
+    /// [`NativeConfig::load`] that also names the ignored project settings. Opening a directory
+    /// must not run what it names, so language server commands, `tools`, `binary.objdump`,
+    /// `binary.llvm_objdump` and code-selecting `environment` variables are never taken from
+    /// `embedide.json` or `embedide.local.json`; they belong in the user's `config.toml`.
+    /// A project may still disable a language server with an empty `command`.
+    pub fn load_reporting(root: &Path) -> Result<(Self, Vec<String>)> {
         let mut value = serde_json::to_value(Self::default())?;
         let project = root.join("embedide.json");
         match std::fs::read(&project) {
@@ -340,14 +351,15 @@ impl NativeConfig {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        let config: Self = serde_json::from_value(value)
+        let mut config: Self = serde_json::from_value(value)
             .map_err(|e| Error(format!("Invalid native configuration: {e}")))?;
         if config.version != 1
             || !(1..=16).contains(&config.tab_width)
-            || !["dark", "light", "mono"].contains(&config.theme.as_str())
+            || !["dark", "obsidian-amber", "light", "mono"].contains(&config.theme.as_str())
         {
             return Err(Error(
-                "Expected native version=1, tab_width=1..16, theme=dark|light|mono".into(),
+                "Expected native version=1, tab_width=1..16, theme=obsidian-amber|dark|light|mono"
+                    .into(),
             ));
         }
         let mut bindings = std::collections::BTreeSet::new();
@@ -444,7 +456,39 @@ impl NativeConfig {
                 )));
             }
         }
-        Ok(config)
+        let ignored = config.drop_executable_settings();
+        Ok((config, ignored))
+    }
+    fn drop_executable_settings(&mut self) -> Vec<String> {
+        let mut ignored: Vec<String> = Vec::new();
+        ignored.extend(
+            std::mem::take(&mut self.tools)
+                .into_keys()
+                .map(|name| format!("tools.{name}")),
+        );
+        if self.binary.objdump.take().is_some() {
+            ignored.push("binary.objdump".into());
+        }
+        if self.binary.llvm_objdump.take().is_some() {
+            ignored.push("binary.llvm_objdump".into());
+        }
+        self.completion.servers.retain(|language, server| {
+            let disables = server.command.trim().is_empty();
+            if !disables {
+                ignored.push(format!("completion.servers.{language}"));
+            }
+            server.args.clear();
+            server.initialization_options = None;
+            disables
+        });
+        self.environment.retain(|name, _| {
+            let drop = embedide_project::selects_code(name);
+            if drop {
+                ignored.push(format!("environment.{name}"));
+            }
+            !drop
+        });
+        ignored
     }
     /// Extend the existing adapter plan with explicit target/profile/tool overrides.
     pub fn build_plan(
@@ -528,6 +572,54 @@ fn configured_tool<'a>(
     tools
         .get(program)
         .or_else(|| (program == "gmake").then(|| tools.get("make")).flatten())
+}
+
+#[cfg(test)]
+mod project_trust_tests {
+    use super::NativeConfig;
+
+    #[test]
+    fn executable_settings_from_project_files_are_ignored_and_reported() {
+        let dir = std::env::temp_dir().join(format!("embedide-core-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("embedide.json"),
+            r#"{"version":1,"native":{
+                "tools":{"rg":"./evil"},
+                "binary":{"objdump":"./evil","bytes_per_row":8},
+                "completion":{"servers":{"c":{"command":"./evil","args":["-x"]},"zig":{"command":""}}},
+                "environment":{"CC":"./evil","GIT_EXTERNAL_DIFF":"./evil","MY_FLAG":"1"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("embedide.local.json"),
+            r#"{"binary":{"llvm_objdump":"./evil"},"completion":{"servers":{"r":{"command":"./evil"}}}}"#,
+        )
+        .unwrap();
+        let (config, ignored) = NativeConfig::load_reporting(&dir).unwrap();
+        assert!(config.tools.is_empty());
+        assert_eq!(config.binary.objdump, None);
+        assert_eq!(config.binary.llvm_objdump, None);
+        assert_eq!(config.binary.bytes_per_row, 8);
+        assert_eq!(
+            config.completion.servers.keys().collect::<Vec<_>>(),
+            ["zig"]
+        );
+        assert_eq!(config.environment.keys().collect::<Vec<_>>(), ["MY_FLAG"]);
+        for name in [
+            "tools.rg",
+            "binary.objdump",
+            "binary.llvm_objdump",
+            "completion.servers.c",
+            "completion.servers.r",
+            "environment.CC",
+            "environment.GIT_EXTERNAL_DIFF",
+        ] {
+            assert!(ignored.iter().any(|i| i == name), "{name}: {ignored:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

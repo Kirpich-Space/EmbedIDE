@@ -2,6 +2,7 @@
 //! and only after printing what will be sent. --dry-run never connects.
 use crate::{fail, CliResult, Out};
 use clap::{Args, Subcommand};
+use embedide_ai::cli::escape_terminal;
 use embedide_ai::{
     agent,
     auth::{self, KeySource},
@@ -540,7 +541,7 @@ pub fn run(cmd: AiCmd, out: &Out) -> CliResult<(Value, u8)> {
                 let streaming = !no_stream && !out.json;
                 let resp = chat::send(backend.as_ref(), &req, &cancel, &mut |d| {
                     if streaming {
-                        print!("{d}");
+                        print!("{}", for_display(d, std::io::stdout().is_terminal()));
                         let _ = std::io::stdout().flush();
                     }
                 })
@@ -548,7 +549,7 @@ pub fn run(cmd: AiCmd, out: &Out) -> CliResult<(Value, u8)> {
                 if streaming {
                     println!();
                 } else {
-                    out.line(&resp.text);
+                    out.line(&for_display(&resp.text, std::io::stdout().is_terminal()));
                 }
                 if let (Some(i), Some(o)) = (resp.usage.input_tokens, resp.usage.output_tokens) {
                     out.err(&format!("  tokens: {i} in, {o} out"));
@@ -620,7 +621,10 @@ pub fn run(cmd: AiCmd, out: &Out) -> CliResult<(Value, u8)> {
             announce(out, &c, request_bytes(&r), Some(&own));
             let comp =
                 complete::complete(backend.as_ref(), &req, &c.model, &cancel).map_err(to_err)?;
-            out.line(&comp.insertion);
+            out.line(&for_display(
+                &comp.insertion,
+                std::io::stdout().is_terminal(),
+            ));
             Ok((
                 json!({"provider": c.provider, "model": c.model, "completion": comp}),
                 0,
@@ -698,7 +702,11 @@ pub fn run(cmd: AiCmd, out: &Out) -> CliResult<(Value, u8)> {
                 out.line("No changes proposed.");
                 return Ok((json!({"proposal": p, "applied": false}), 0));
             }
-            out.line(&p.diff);
+            // What is reviewed before `y` must be what is on screen, even through a pipe.
+            out.line(&for_display(
+                &p.diff,
+                apply || std::io::stdout().is_terminal(),
+            ));
             let mut applied = false;
             if apply {
                 let confirmed = yes || {
@@ -728,6 +736,15 @@ pub fn run(cmd: AiCmd, out: &Out) -> CliResult<(Value, u8)> {
             }
             Ok((json!({"proposal": p, "applied": applied}), 0))
         }
+    }
+}
+
+/// Model text for the reader: escaped when a person reads it, raw when a program does.
+fn for_display(text: &str, for_reader: bool) -> std::borrow::Cow<'_, str> {
+    if for_reader {
+        escape_terminal(text)
+    } else {
+        text.into()
     }
 }
 
@@ -773,13 +790,15 @@ impl agent::Host for TermHost {
         match event {
             E::Started { session, model } => eprintln!(
                 "· started{}{}",
-                model.map(|m| format!(" · {m}")).unwrap_or_default(),
+                model
+                    .map(|m| format!(" · {}", escape_terminal(&m)))
+                    .unwrap_or_default(),
                 session
-                    .map(|s| format!(" · session {s}"))
+                    .map(|s| format!(" · session {}", escape_terminal(&s)))
                     .unwrap_or_default()
             ),
             E::Text(t) => {
-                eprint!("{t}");
+                eprint!("{}", escape_terminal(&t));
                 if !self.text_open {
                     self.last.clear();
                 }
@@ -787,16 +806,18 @@ impl agent::Host for TermHost {
                 self.text_open = true;
             }
             E::Message(t) => {
-                eprintln!("{t}");
+                eprintln!("{}", escape_terminal(&t));
                 self.last = t;
             }
             E::Thinking => {}
-            E::Tool { name, detail } => eprintln!("· {name} {detail}"),
-            E::Command { command, .. } => eprintln!("$ {command}"),
+            E::Tool { name, detail } => {
+                eprintln!("· {} {}", escape_terminal(&name), escape_terminal(&detail))
+            }
+            E::Command { command, .. } => eprintln!("$ {}", escape_terminal(&command)),
             E::CommandDone { exit, output, .. } => {
                 let last: Vec<&str> = output.lines().rev().take(6).collect();
                 for l in last.iter().rev() {
-                    eprintln!("  │ {l}");
+                    eprintln!("  │ {}", escape_terminal(l));
                 }
                 eprintln!(
                     "  └ {}",
@@ -807,9 +828,11 @@ impl agent::Host for TermHost {
                     }
                 );
             }
-            E::FileChanged { path, kind } => eprintln!("✎ {path} ({kind})"),
-            E::Denied { what, reason } => eprintln!("⊘ {what}: {reason}"),
-            E::Note(n) => eprintln!("· {n}"),
+            E::FileChanged { path, kind } => eprintln!("✎ {} ({kind})", escape_terminal(&path)),
+            E::Denied { what, reason } => {
+                eprintln!("⊘ {}: {}", escape_terminal(&what), escape_terminal(&reason))
+            }
+            E::Note(n) => eprintln!("· {}", escape_terminal(&n)),
             E::Check {
                 command,
                 ok,
@@ -823,15 +846,23 @@ impl agent::Host for TermHost {
                     .iter()
                     .rev()
                 {
-                    eprintln!("  │ {l}");
+                    eprintln!("  │ {}", escape_terminal(l));
                 }
-                eprintln!("{} check: {command}", if ok { "✓" } else { "✗" });
+                eprintln!(
+                    "{} check: {}",
+                    if ok { "✓" } else { "✗" },
+                    escape_terminal(&command)
+                );
             }
         }
     }
     fn approve(&mut self, req: &agent::Approval, cancel: &Cancel) -> agent::Decision {
         self.close_text();
-        eprintln!("⚠ Approval needed: {}\n  why: {}", req.summary, req.reason);
+        eprintln!(
+            "⚠ Approval needed: {}\n  why: {}",
+            escape_terminal(&req.summary),
+            escape_terminal(&req.reason)
+        );
         if !self.interactive {
             eprintln!("  refused (no terminal to ask on)");
             return agent::Decision::Deny("No terminal to ask the user; refused".into());
@@ -839,18 +870,47 @@ impl agent::Host for TermHost {
         if cancel.is_cancelled() {
             return agent::Decision::Cancel;
         }
-        eprint!("  [y] allow once  [a] allow similar  [n] deny  [s] stop > ");
-        let _ = std::io::stderr().flush();
-        let mut a = String::new();
-        if std::io::stdin().lock().read_line(&mut a).is_err() {
-            return agent::Decision::Cancel;
+        match &req.similar {
+            Some(scope) => {
+                eprintln!("  a remembers for this session: {}", escape_terminal(scope));
+                eprint!("  [y] allow once  [a] allow similar  [n] deny  [s] stop > ");
+            }
+            None => eprint!("  [y] allow once  [n] deny  [s] stop > "),
         }
+        let _ = std::io::stderr().flush();
+        let Some(a) = read_answer(cancel) else {
+            eprintln!();
+            return agent::Decision::Cancel;
+        };
         match a.trim().to_ascii_lowercase().as_str() {
             "y" | "yes" => agent::Decision::Allow,
             "a" | "always" => agent::Decision::AllowSimilar,
             "s" | "stop" => agent::Decision::Cancel,
             "" | "n" | "no" => agent::Decision::Deny(String::new()),
             other => agent::Decision::Deny(other.to_string()),
+        }
+    }
+}
+
+/// One line from the terminal; `None` on end of input or cancellation (Ctrl-C restarts a
+/// blocked read, so it happens on a thread that can be left behind).
+fn read_answer(cancel: &Cancel) -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        if std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .is_ok_and(|n| n > 0)
+        {
+            let _ = tx.send(line);
+        }
+    });
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(line) => return Some(line),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !cancel.is_cancelled() => {}
+            Err(_) => return None,
         }
     }
 }
@@ -936,7 +996,8 @@ fn agent_task(
         }
     ));
     let mut host = TermHost {
-        interactive: std::io::stdin().is_terminal(),
+        // A question nobody can see must not be answered by whatever is typed.
+        interactive: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
         text_open: false,
         last: String::new(),
     };
@@ -983,14 +1044,14 @@ fn agent_task(
             && std::io::stderr().is_terminal()
             && last.summary.trim() == host.last.trim();
         if !last.summary.is_empty() && !shown {
-            out.line(&last.summary);
+            out.line(&escape_terminal(&last.summary));
         }
     }
     for f in &files {
         out.line(&format!(
             "{} {}",
             f["change"].as_str().unwrap_or(""),
-            f["path"].as_str().unwrap_or("")
+            escape_terminal(f["path"].as_str().unwrap_or("")).replace('\n', "\\n")
         ));
     }
     let data = json!({

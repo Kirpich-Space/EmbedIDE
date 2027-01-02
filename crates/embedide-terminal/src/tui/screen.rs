@@ -1,7 +1,7 @@
 //! Row-diff writer. No source bytes are interpreted as terminal commands.
-use super::layout::Frame;
+use super::layout::{unsafe_char, Frame};
 pub use super::theme::Theme;
-use super::theme::{ansi256, colors256, paint_color, surface_colors, truecolor};
+use super::theme::{ansi256, colors256, truecolor, Look};
 use crossterm::{
     cursor::{Hide, MoveTo, SetCursorStyle, Show},
     queue,
@@ -12,12 +12,28 @@ use crossterm::{
 };
 use std::io::{self, Write};
 
+/// Last line of defence: rows should already be clean, but nothing in them may reach the
+/// terminal as a command or reorder the line.
+fn inert(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(unsafe_char) {
+        return text.into();
+    }
+    text.chars()
+        .map(|c| match c {
+            '\t' => " ".into(),
+            c if unsafe_char(c) => c.escape_default().to_string(),
+            c => c.to_string(),
+        })
+        .collect::<String>()
+        .into()
+}
+
 /// Cached terminal frame and reusable output buffer.
 #[derive(Default)]
 pub struct Screen {
     previous: Option<Frame>,
     output: Vec<u8>,
-    theme: Theme,
+    look: Look,
 }
 impl Screen {
     /// Emit changed rows and cursor only. Identical frames produce no I/O.
@@ -35,10 +51,16 @@ impl Screen {
             .as_ref()
             .is_none_or(|old| old.size != frame.size);
         if resized {
-            queue!(self.output, Clear(ClearType::All))?;
+            queue!(
+                self.output,
+                SetBackgroundColor(self.look.base_background(colors256())),
+                Clear(ClearType::All)
+            )?;
         }
         let has_256 = colors256();
         let has_truecolor = truecolor();
+        // Cleared cells (and the reserved last column) take the theme's background.
+        let base = self.look.base_background(has_256);
         for (index, row) in frame.rows.iter().enumerate() {
             if !resized && self.previous.as_ref().and_then(|old| old.rows.get(index)) == Some(row) {
                 continue;
@@ -47,17 +69,19 @@ impl Screen {
                 self.output,
                 MoveTo(0, index as u16),
                 SetAttribute(Attribute::Reset),
+                SetBackgroundColor(base),
                 Clear(ClearType::CurrentLine)
             )?;
             let mut last_state: Option<(Color, Color, u8)> = None;
             for run in &row.runs {
                 let (mut colors, chrome) =
-                    surface_colors(self.theme, run.surface, run.selected, has_256);
+                    self.look
+                        .colors(run.surface, run.style, run.selected, has_256);
                 if let Some(paint) = run.style {
                     let keep_paint =
                         run.surface != super::theme::Surface::Brand && (chrome || !run.selected);
                     if keep_paint {
-                        colors.0 = paint_color(self.theme, paint);
+                        colors.0 = self.look.paint_color(paint, has_truecolor, has_256);
                     }
                 }
                 let cell = run.cell.unwrap_or_default();
@@ -96,7 +120,7 @@ impl Screen {
                     )?;
                     last_state = Some(state);
                 }
-                queue!(self.output, Print(&run.text))?;
+                queue!(self.output, Print(inert(&run.text)))?;
             }
         }
         queue!(self.output, SetAttribute(Attribute::Reset), ResetColor)?;
@@ -121,9 +145,25 @@ impl Screen {
 impl Screen {
     /// Change palette and force one full redraw.
     pub fn set_theme(&mut self, theme: Theme) {
-        if self.theme != theme {
-            self.theme = theme;
+        self.set_look(Look::new(theme));
+    }
+    /// Change colours (theme, overrides, transparency) and force one full redraw.
+    pub fn set_look(&mut self, look: Look) {
+        if self.look != look {
+            self.look = look;
             self.previous = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_and_bidi_characters_in_a_row_are_printed_as_text() {
+        let text = inert("a\x1b]52;c;x\x07\u{202e}\u{9b}\r\tb");
+        assert_eq!(text, "a\\u{1b}]52;c;x\\u{7}\\u{202e}\\u{9b}\\r b");
+        assert_eq!(inert("обычный текст"), "обычный текст");
     }
 }

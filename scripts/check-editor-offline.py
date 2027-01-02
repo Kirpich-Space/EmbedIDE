@@ -64,7 +64,7 @@ def terminal_manifest():
     # build below leaves it out.
     optional = {"crossterm", "unicode-segmentation", "unicode-width", "embedide-core", "serde_json",
                 "portable-pty", "vt100", "embedide-build", "embedide-workspace", "embedide-toolchains",
-                "embedide-ai"}
+                "embedide-ai", "tempfile"}
     if deps.get("embedide-editor") != {"workspace": True} or set(deps) != optional | {"embedide-editor"}:
         raise ValueError("terminal dependencies changed; update the line-only offline checker")
     if not all(deps[name].get("optional") for name in optional):

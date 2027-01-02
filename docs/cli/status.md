@@ -4,6 +4,24 @@ Environment of record: Linux x86_64 (Artix, `glibc`), rustc 1.99.1. For full per
 benchmark details see [compatibility-matrix.md](compatibility-matrix.md), [benchmarks.md](benchmarks.md),
 and [engineering-checkpoint.md](engineering-checkpoint.md).
 
+## Re-check before publishing 0.3.0 (2027-01-02, Linux x86_64, debug builds)
+
+Run after the security, agent and quality fixes and the interface redesign (obsidian-amber theme, one
+status line, collapsible drawer, dot file toggle) listed in the CHANGELOG. It supersedes the fmt, clippy,
+test and PTY rows of the 2026-12-28 table below; the release binaries measured there predate these fixes
+and were not rebuilt.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -D warnings` (host and `x86_64-unknown-freebsd`) | pass (0 warnings) |
+| `cargo test --workspace -- --test-threads=4` | **494 passed, 0 failed, 0 ignored** (42 suites) |
+| `check-embed-pty.py` (updated to the redesigned interface) | **38/38** |
+| `check-terminal-pty.py`, `check-tui-pty.py` (terminal editor / `embed --cli`) | 4/4, 12/12, 12/12 |
+| `check-workspace-pty.py`, `check-native-cli.py`, `check-serial-bridge.py` (with `embed`) | 7/7, 10/10, 6/6 |
+| Claude Code 2.1.311 and Codex CLI 0.180.0 against a local mock API, hostile project configuration | no project hook, MCP server, `env` or allow rule took effect |
+| Screen renders inspected (truecolor, 256 and 16 colours, ASCII, light, transparent; mock agent approval and `/review`) | layout and colours as intended; not yet checked in a physical kitty window |
+| `cargo audit`, Rust 1.85, musl tests | not run |
+
 ## Release check 0.3.0 (2026-12-28, Linux x86_64)
 
 | Check | Result |
@@ -19,7 +37,7 @@ and [engineering-checkpoint.md](engineering-checkpoint.md).
 | 9 host languages build+run (C, C++, Rust, Zig, Fortran, Python, Go, NASM, GNU as) + `embed build` (Makefile C, native Fortran, generated Fortran Makefile `make run`) | pass |
 | Live LSP PTY (`clangd`, `rust-analyzer`, `zls`) + offline fallback (Fortran, Python, Go) | pass |
 | `scripts/bench-competitive.py` | **18/18** (`100.0%`), cold CLI startup `1.31 ms` |
-| `cargo check --workspace --locked` for `x86_64-unknown-freebsd` & `x86_64-unknown-netbsd` | pass (cross-check only; SSH `kirpich@100.105.250.77:22` timed out) |
+| `cargo check --workspace --locked` for `x86_64-unknown-freebsd` & `x86_64-unknown-netbsd` | pass (cross-check only; SSH `user@freebsd-host:22` timed out) |
 | Legacy `scripts/check-embed-pty.py` (pre-`0.3.0` ASCII assertions) | 2 passed / 36 failed on legacy `NORMAL \|`, `> EXPLORER`, `ASSISTANT · NORMAL`, `> TERMINAL \|`, and ASCII `\|` column-split markers |
 
 GNU/Hurd is **unsupported** due to three upstream `Cargo.lock` blockers (`serialport 4.10.1`, `nix 0.26.4`, `portable-pty 0.9.0` → `serial2 0.2.39`).

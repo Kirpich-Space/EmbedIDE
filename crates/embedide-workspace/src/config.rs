@@ -309,6 +309,68 @@ impl Default for EditorConfig {
     }
 }
 
+/// `[ui]`: how the full-screen IDE looks. Display only.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct UiConfig {
+    /// `obsidian-amber` (default, also `dark`), `light` or `mono`; overrides
+    /// the project's `native.theme`.
+    pub theme: Option<String>,
+    /// Keep the terminal's own background (wallpapers stay visible).
+    pub transparent: bool,
+    /// `auto` (default: by `TERM` and the locale), `unicode` or `ascii`.
+    pub glyphs: Option<String>,
+    /// Show dot files in the explorer at start (`.` toggles).
+    pub show_hidden: bool,
+    /// `[ui.colors]`: token name to `#rrggbb` (see docs/cli/tui.md).
+    pub colors: BTreeMap<String, String>,
+}
+
+/// `[native.completion.servers.<lang>]`: a language server started without a shell.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct UserLspServer {
+    /// Executable name or path; an empty string disables the server.
+    pub command: String,
+    /// Literal arguments.
+    pub args: Vec<String>,
+    /// `initializationOptions` sent to the server.
+    pub initialization_options: Option<serde_json::Value>,
+}
+
+/// `[native.completion]`
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UserCompletionConfig {
+    /// Language server overrides per language.
+    pub servers: BTreeMap<String, UserLspServer>,
+}
+
+/// `[native.binary]`
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UserBinaryConfig {
+    /// GNU objdump to use.
+    pub objdump: Option<String>,
+    /// llvm-objdump to use.
+    pub llvm_objdump: Option<String>,
+}
+
+/// `[native]`: IDE settings that choose which programs run. They are honoured only here, never
+/// from a project's `embedide.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UserNativeConfig {
+    /// Map tool names to executable paths.
+    pub tools: BTreeMap<String, String>,
+    /// Environment for tasks, builds and the terminal.
+    pub environment: BTreeMap<String, String>,
+    /// Language servers.
+    pub completion: UserCompletionConfig,
+    /// Disassemblers.
+    pub binary: UserBinaryConfig,
+}
+
 /// Everything in `config.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -322,6 +384,10 @@ pub struct UserConfig {
     /// `[keys]`: global user keybindings.
     #[serde(default)]
     pub keys: BTreeMap<String, String>,
+    /// `[native]`: programs the IDE may run.
+    pub native: UserNativeConfig,
+    /// `[ui]`: appearance.
+    pub ui: UiConfig,
 }
 
 impl UserConfig {
@@ -361,6 +427,29 @@ impl UserConfig {
         for lang in c.toolchains.defaults.keys() {
             lang.parse::<embedide_toolchains::Language>()
                 .map_err(Error)?;
+        }
+        let ui = &c.ui;
+        if let Some(theme) = &ui.theme {
+            if !["obsidian-amber", "dark", "light", "mono"].contains(&theme.as_str()) {
+                return Err(Error(format!(
+                    "ui.theme '{theme}': use obsidian-amber, light or mono"
+                )));
+            }
+        }
+        if let Some(glyphs) = &ui.glyphs {
+            if !["auto", "unicode", "ascii"].contains(&glyphs.as_str()) {
+                return Err(Error(format!(
+                    "ui.glyphs '{glyphs}': use auto, unicode or ascii"
+                )));
+            }
+        }
+        for (name, colour) in &ui.colors {
+            let valid = colour.len() == 7
+                && colour.starts_with('#')
+                && colour[1..].bytes().all(|b| b.is_ascii_hexdigit());
+            if !valid {
+                return Err(Error(format!("ui.colors.{name} '{colour}': use #rrggbb")));
+            }
         }
         if c.ai.max_tokens == 0 || c.ai.max_tokens > 64_000 {
             return Err(Error("ai.max_tokens must be 1..64000".into()));
@@ -633,6 +722,21 @@ mod tests {
     }
 
     #[test]
+    fn native_executable_settings_parse_from_user_config() {
+        let c = UserConfig::parse(
+            "[native.tools]\nrg = \"/opt/rg\"\n[native.environment]\nCC = \"clang\"\n\
+             [native.binary]\nobjdump = \"/opt/objdump\"\n\
+             [native.completion.servers.c]\ncommand = \"clangd\"\nargs = [\"--x\"]\n",
+        )
+        .unwrap();
+        assert_eq!(c.native.tools["rg"], "/opt/rg");
+        assert_eq!(c.native.environment["CC"], "clang");
+        assert_eq!(c.native.binary.objdump.as_deref(), Some("/opt/objdump"));
+        assert_eq!(c.native.completion.servers["c"].args, ["--x"]);
+        assert!(UserConfig::parse("[native]\nunknown = 1\n").is_err());
+    }
+
+    #[test]
     fn editor_live_diagnostics_and_auto_save_settings_parse_and_validate() {
         let defaults = UserConfig::parse("").unwrap();
         assert!(defaults.editor.live_diagnostics);
@@ -642,6 +746,14 @@ mod tests {
         assert!(defaults.editor.auto_save_on_build);
         assert!(!defaults.editor.relative_line_numbers);
         assert!(defaults.editor.auto_pairs);
+        let ui = UserConfig::parse(
+            "[ui]\ntheme = \"obsidian-amber\"\ntransparent = true\n[ui.colors]\naccent = \"#c99f62\"\n",
+        )
+        .unwrap()
+        .ui;
+        assert!(ui.transparent && ui.colors["accent"] == "#c99f62");
+        assert!(UserConfig::parse("[ui]\ntheme = \"neon\"\n").is_err());
+        assert!(UserConfig::parse("[ui.colors]\naccent = \"red\"\n").is_err());
         assert!(defaults.keys.is_empty());
 
         let custom = UserConfig::parse(
